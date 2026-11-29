@@ -12,14 +12,14 @@ exact ids, files and tests.
 ## Agreed direction
 
 - Saving decisions is opt-in (`geco.rememberDialogDecisions`, default `false`).
-- Saved answers are **shared across repositories in the current workspace by default**
-  (`geco.dialogDecisionScope`, `global`): saving "Rename (always)" answers that
-  question across that workspace, which is far faster
-  to manage than a bucket per repo. `perRepository` keeps the old per-repo
-  buckets. Switching scope separates the buckets cleanly — a global answer is not
-  silently reused under a per-repository key, and vice versa.
-- The patch file **Apply Patch Automatically** remembers follows the same rule
-  through `geco.lastPatchFileScope` (also `global` by default).
+- `geco.dialogDecisionScope` defaults to `workspace`, sharing answers among
+  repositories in this workspace. `perRepository` separates repositories in
+  that workspace. `global` uses a separate profile-global bucket shared across
+  project folders. The former workspace-only `global` was renamed `workspace`;
+  explicitly configured old `global` values must be changed to `workspace` to
+  retain old behavior. Existing approvals are not copied to global.
+- The patch file remembered by **Apply Patch Automatically** is still workspace
+  state and uses its independent `geco.lastPatchFileScope` setting.
 - Repeatable choices may be saved even for dangerous actions, including force
   push. `geco.rememberForceDialogDecisions` (default `true`) gates the force
   push, diverged-move and unmerged-delete decisions in addition to the master.
@@ -49,15 +49,10 @@ exact ids, files and tests.
    (`canonicalRepoKey`). Path aliases of the same checkout share its scope; linked worktrees have
    distinct roots and separate scopes. An empty/unresolvable identity
    fails closed: ask, never approve, never save.
-3b. **Scope is selectable.** `geco.dialogDecisionScope` (`global` default, or
-   `perRepository`) decides the storage key a decision maps to:
-   `decisionRepoKey(repoPath, scope)` returns a single shared
-   `GLOBAL_DECISION_KEY` for `global`, or the canonical repository key for
-   `perRepository`. A `global` answer is therefore reused across every
-   repository in the workspace and edited in one bucket in the management view; `perRepository`
-   restores the original per-repo behaviour. The same `global`/`perRepository`
-   choice (`geco.lastPatchFileScope`) governs the patch file
-   **Apply Patch Automatically** remembers. The two settings are independent.
+3b. **Scope is selectable.** `workspace` and `global` both use the shared
+   `GLOBAL_DECISION_KEY` but in separate state stores; `perRepository` uses a
+   canonical repository key in workspace state. No approval is promoted across
+   storage scopes. The patch-file scope is independent and workspace-only.
 4. **The management view is an explicit settings surface.** Editing it is
    allowed while the master switch is off — rows show *inactive: mode
    disabled*, enabling there only *stores* an answer, and dialogs neither
@@ -173,10 +168,11 @@ only ever meet these rows.
 - Typed, versioned registry in `src/core/dialogDecisions.ts`: stable ids,
   allowed answer (`yes` only), per-question `policyVersion`. Unknown ids,
   unknown answers and stale policy versions parse as unset.
-- Storage is extension **workspace state** under `geco.dialogDecisions.v1`,
-  keyed either by the shared `GLOBAL_DECISION_KEY` (scope `global`) or by the
-  canonical repository identity (scope `perRepository`); never synced, never in
-  settings. No credentials, dialog text, SHAs or file contents are stored.
+- Storage is workspace state (`workspace`, `perRepository`) or profile-global
+  state (`global`) under `geco.dialogDecisions.v1`. Neither is Settings Synced.
+  Profiles and remote extension hosts can have separate global state. Concurrent
+  windows can have stale copies and overwrite each other's updates. No
+  credentials, dialog text, SHAs or file contents are stored.
 - Read failure → ask normally (plain confirm, no "(always)" offer). Write
   failure → the explicitly chosen one-time action proceeds; the failure is
   logged and reported, nothing is pretended saved. Missing repository
@@ -187,10 +183,8 @@ only ever meet these rows.
 **Git Easy Ops: Debug Saved Dialog Decisions** (Command Palette) prints the
 complete state as one pasteable block - Output channel *and* clipboard:
 
-- the workspace's storage folder (compare it between windows: same path =
-  same decisions, different path = different decisions) and the window
-  semantics - decisions never cross workspaces, and two windows on the same
-  workspace only converge after a reload;
+- the workspace's storage folder, active storage scope, and window concurrency
+  limitations (the folder does not identify profile-global storage);
 - each decision setting with its effective value and where it is set
   (user / workspace / default);
 - the bucket key dialogs read right now (`__geco_global__` or the canonical
@@ -208,8 +202,8 @@ complete state as one pasteable block - Output channel *and* clipboard:
 | Registry, parser, in-memory store, row-state machine | `src/core/dialogDecisions.ts` |
 | Asking path (skip / offer "(always)" / save) | `Controller.confirmDecision` in `src/core/controller.ts` |
 | Master setting | `rememberDialogDecisions` in `src/core/config.ts` + `package.json` |
-| Scope settings | `dialogDecisionScope`, `lastPatchFileScope` in `src/core/config.ts` + `package.json` (both default `global`) |
-| Workspace-state store, canonical repo key (scope-aware) | `src/vscode/dialogDecisionStore.ts` (`decisionRepoKey` in `src/core/dialogDecisions.ts`) |
+| Scope settings | `dialogDecisionScope`, `lastPatchFileScope` in `src/core/config.ts` + `package.json` (dialog decisions default `workspace`, patch files default `global`) |
+| Workspace/global-state store, canonical repo key (scope-aware) | `src/vscode/dialogDecisionStore.ts` (`decisionRepoKey` in `src/core/dialogDecisions.ts`) |
 | Management view | `src/vscode/dialogDecisionsTree.ts`, wired in `src/extension.ts` |
 | Debug report (pasteable state dump) | `formatDialogDecisionDebugReport` in `src/core/dialogDecisionDebug.ts`, wired as `geco.debugDialogDecisions` in `src/extension.ts` |
 | Tests | `src/test/core/dialogDecisions.test.ts` (+ manifest/config suites) |

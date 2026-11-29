@@ -4,6 +4,22 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
+## 0.4.40
+
+### Changed
+
+- Renamed the former workspace-only `dialogDecisionScope: global` to
+  `workspace` (the new default). Existing workspace buckets remain intact.
+  The new `global` uses a separate profile-global state bucket shared across
+  project folders. Existing workspace approvals are **not** copied into it;
+  re-enable them explicitly. If you explicitly set `global` before upgrading,
+  change it to `workspace` to retain the old behavior. Global decisions are not
+  Settings Synced; remote hosts and other profiles can have separate storage.
+  Concurrent windows may still have stale state or overwrite each other's changes.
+- The management view, clear-all confirmation and debug report identify the
+  active storage and scope. Clear-all clears only the active storage: all
+  workspace buckets or the profile-global bucket.
+
 ## 0.4.39
 
 ### Added

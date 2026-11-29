@@ -33,7 +33,7 @@ describe('config - defaults', () => {
 		assert.equal(DEFAULT_SETTINGS.confirmDestructiveOperations, true);
 		assert.equal(DEFAULT_SETTINGS.rememberDialogDecisions, false, 'saved dialog decisions are opt-in');
 		assert.equal(DEFAULT_SETTINGS.rememberForceDialogDecisions, true, 'force decisions can be remembered when the master switch is on');
-		assert.equal(DEFAULT_SETTINGS.dialogDecisionScope, 'global', 'saved dialog answers are shared across repositories by default');
+		assert.equal(DEFAULT_SETTINGS.dialogDecisionScope, 'workspace', 'saved dialog answers are shared across repositories by default');
 		assert.equal(DEFAULT_SETTINGS.lastPatchFileScope, 'global', 'the remembered patch file is shared across repositories by default');
 		assert.equal(DEFAULT_SETTINGS.aggregateUndoLastOperation, true, 'aggregated undo is the default');
 		assert.equal(DEFAULT_SETTINGS.preserveCommitterDateOnReword, true);

@@ -16,6 +16,8 @@ export type PatchApplyMode = 'am' | 'apply';
  * (`global`), or a separate bucket per repository (`perRepository`).
  */
 export type StorageScope = 'global' | 'perRepository';
+/** Dialog decisions additionally support a workspace-wide bucket. */
+export type DialogDecisionScope = StorageScope | 'workspace';
 
 export interface Settings {
 	gitPath: string;
@@ -47,15 +49,8 @@ export interface Settings {
 	rememberDialogDecisions: boolean;
 	/** Also allow saved answers for force push, diverged moves and unmerged deletion. */
 	rememberForceDialogDecisions: boolean;
-	/**
-	 * Scope of saved dialog answers ("<action> (always)"): `global` keeps one
-	 * shared bucket for every repository (saving "Rename (always)" answers it
-	 * everywhere), `perRepository` keeps a separate bucket per repo. Default
-	 * `global` — the same few answers are wanted in every repo, and a single
-	 * scope is far faster to manage. The `rememberDialogDecisions` master
-	 * switch still gates saving entirely.
-	 */
-	dialogDecisionScope: StorageScope;
+	/** Workspace-wide by default; global is shared across workspaces in this profile. */
+	dialogDecisionScope: DialogDecisionScope;
 	/**
 	 * Scope of the patch file "Apply Patch Automatically" remembers: `global`
 	 * shares the last applied patch file across repositories, `perRepository`
@@ -117,13 +112,14 @@ export const DEFAULT_SETTINGS: Settings = {
 	showGraphLanes: true,
 	rememberDialogDecisions: false,
 	rememberForceDialogDecisions: true,
-	dialogDecisionScope: 'global',
+	dialogDecisionScope: 'workspace',
 	lastPatchFileScope: 'global',
 	hiddenMenuItems: [],
 };
 
 const FORCE_PUSH_MODES: readonly ForcePushMode[] = ['lease', 'force'];
 const PATCH_DESTINATIONS: readonly PatchDestination[] = ['current', 'newBranch', 'worktree'];
+const DIALOG_DECISION_SCOPES: readonly DialogDecisionScope[] = ['global', 'workspace', 'perRepository'];
 const STORAGE_SCOPES: readonly StorageScope[] = ['global', 'perRepository'];
 
 function asString(value: unknown, fallback: string): string {
@@ -186,7 +182,7 @@ export function normalizeSettings(raw: Record<string, unknown> | undefined | nul
 		showGraphLanes: asBoolean(source.showGraphLanes, DEFAULT_SETTINGS.showGraphLanes),
 		rememberDialogDecisions: asBoolean(source.rememberDialogDecisions, DEFAULT_SETTINGS.rememberDialogDecisions),
 		rememberForceDialogDecisions: asBoolean(source.rememberForceDialogDecisions, DEFAULT_SETTINGS.rememberForceDialogDecisions),
-		dialogDecisionScope: asEnum(source.dialogDecisionScope, STORAGE_SCOPES, DEFAULT_SETTINGS.dialogDecisionScope),
+		dialogDecisionScope: asEnum(source.dialogDecisionScope, DIALOG_DECISION_SCOPES, DEFAULT_SETTINGS.dialogDecisionScope),
 		lastPatchFileScope: asEnum(source.lastPatchFileScope, STORAGE_SCOPES, DEFAULT_SETTINGS.lastPatchFileScope),
 		hiddenMenuItems: normalizeHiddenItems(source.hiddenMenuItems),
 	};

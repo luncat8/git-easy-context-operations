@@ -98,17 +98,20 @@ and VSCodium, no proposed API needed for the default install.
   shows every question's state, with per-row reset and clear-all. Undo and
   other non-repeatable questions can never be saved. By default the saved
   answers are shared across repositories **in the current workspace**
-  (`geco.dialogDecisionScope`); set it to `perRepository` for separate
-  buckets. The answers are kept in that workspace's own storage: they never
-  cross to a window opened on a different folder, and a second window on
-  the same folder sees them only after a reload. If a saved answer seems
-  to have no effect, run **Git Easy Ops: Debug Saved Dialog Decisions** -
-  it copies a report of the stored state to the clipboard.
+  (`geco.dialogDecisionScope: workspace`). Choose `global` to share a separate
+  set of answers across project folders in the same VS Code profile, or
+  `perRepository` for separate buckets within the workspace. Old `global` meant
+  `workspace`: if explicitly configured before 0.4.40, change it to `workspace`
+  to keep the old behavior. Existing workspace answers are not copied to the
+  new global scope; enable them again deliberately. Decisions are not Settings
+  Synced to other machines; remote extension hosts and profiles may have separate
+  storage. Windows may hold stale state and concurrent saves can overwrite one
+  another. **Git Easy Ops: Debug Saved Dialog Decisions** copies a report of the
+  active storage and settings to the clipboard.
   `geco.rememberForceDialogDecisions` controls whether force push, diverged
   moves and unmerged-branch deletion also offer and use saved answers; it
   requires the master switch. Force-push modes remain separate. The patch file
-  **Apply Patch Automatically** remembers follows the same workspace-scoped
-  rule via `geco.lastPatchFileScope`.
+  **Apply Patch Automatically** remembers remains workspace-scoped via `geco.lastPatchFileScope`.
 
 - **Automatic force push with lease (opt-in)** — turn on
   `geco.autoForcePushWithLease` to push a rewritten tracked branch automatically
@@ -142,7 +145,7 @@ The built-in **Source Control Graph** needs a proposed VS Code API
 (`contribSourceControlHistoryItemMenu`), which a published extension cannot
 declare - so the repository ships a second build for it. *Install* from -graph.vsix to enable it.
 That build reports itself as `<version>+graph` in the Extensions view (e.g.
-`0.4.39+graph`); the distinct version is what makes VS Code offer the
+`0.4.40+graph`); the distinct version is what makes VS Code offer the
 *Restart Extensions* / *Reload Window* prompt after installing it over the
 publishable build - accept it, otherwise the previous build keeps running.
 

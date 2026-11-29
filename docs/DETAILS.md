@@ -5,14 +5,14 @@ The built artifacts are committed to this repository, so a clone is enough:
 
 ```bash
 # sidebar graph, Timeline, SCM menus, palette
-code --install-extension dist/git-easy-context-operations-0.4.39.vsix
+code --install-extension dist/git-easy-context-operations-0.4.40.vsix
 
 # plus the context menus in the built-in Source Control Graph
-code --install-extension dist/git-easy-context-operations-0.4.39+graph.vsix
+code --install-extension dist/git-easy-context-operations-0.4.40+graph.vsix
 ```
 
 (`codium --install-extension ...` works the same way.) The `+graph` build also
-declares `0.4.39+graph` as its version - that is what the Extensions view
+declares `0.4.40+graph` as its version - that is what the Extensions view
 shows, and the different version string is what makes VS Code offer the
 *Restart Extensions* / *Reload Window* prompt after installing it over the
 publishable build. Accept that prompt: without it the previously loaded build
@@ -206,7 +206,7 @@ Marketplace-published extension cannot declare it, so the repo ships a second
 build, and VS Code additionally requires the proposal to be **allowed** for the
 extension id. Both halves are needed:
 
-1. install the graph build (`dist/git-easy-context-operations-0.4.39+graph.vsix`), and
+1. install the graph build (`dist/git-easy-context-operations-0.4.40+graph.vsix`), and
 2. allow the proposal - easiest via `product.json` (no command line at all):
 
 ```jsonc
@@ -310,7 +310,7 @@ Turned on, an eligible confirmation gains a second button -
 **Force Push | Force Push (always) | Cancel** - and picking "(always)" saves
 that one affirmative answer for the configured scope, so the same question is
 skipped next time. By default the scope is all repositories in this workspace;
-`geco.dialogDecisionScope` can instead select one repository. `geco.rememberForceDialogDecisions`
+`geco.dialogDecisionScope` can instead select `global` (all workspaces in this profile) or `perRepository` (within this workspace). `geco.rememberForceDialogDecisions`
 controls the force-related questions and requires the master switch. The ordinary button stays first (Enter never enrols), and
 a one-time answer, Cancel or dismissal never saves anything.
 
@@ -325,15 +325,13 @@ rewriting without a backup bundle, installing git-filter-repo, writing the
 editor's config files, the fast-forward cleanup *choice*) carry no checkbox
 and say why they always ask; inputs, pickers and result-report buttons are
 listed as not applicable. **Clear All Saved Decisions...** wipes every
-repository's decisions in this workspace after a fresh confirmation naming
-that scope; it does not change the master switch.
+bucket in the active storage after a fresh confirmation naming that scope: all workspace buckets for workspace/perRepository, or the global bucket for global. It does not change the master switch.
 
 **Git Easy Ops: Debug Saved Dialog Decisions** answers "what is actually
 saved?" without opening the view: it prints - to the Output channel and to
 the clipboard, ready to paste into a chat - where this window's decisions
-live (the workspace's storage folder, with the note that a window opened on
-another folder has its own storage and a second window on the same folder
-reads it only after a reload), every decision setting with where its
+live (workspace or profile-global state), the workspace storage folder,
+window concurrency limitations, every decision setting and where its
 effective value comes from (user / workspace / default), the bucket key
 dialogs read right now, the raw `geco.dialogDecisions.v1` JSON verbatim, a
 keep/ignore verdict for every stored entry (stale `policyVersion`s, unknown
@@ -355,9 +353,14 @@ are separate decisions; deleting locally never approves deleting on the
 remote; a saved answer is about the *question*, so the branch/commit/remote
 still come from each run, and repository checks, lease checks, recovery
 points and journaling all still run. Decisions live in extension workspace
-state (`geco.dialogDecisions.v1` - one bucket per canonical repository
-under `perRepository` scope, one shared bucket under `global`, never
-synced across workspaces or machines - no SHAs, texts or credentials),
+state (`geco.dialogDecisions.v1` - per-repository or workspace bucket in
+workspaceState, separate global bucket in profile-global state). The old
+workspace-only `global` scope is now `workspace` and remains the default.
+Explicit `global` settings now select the new scope; change them to `workspace`
+for the old behavior. Existing approvals are not promoted automatically; enable
+new global approvals deliberately. State is not Settings Synced; profiles and
+remote extension hosts may be separate. Concurrent windows can have stale state
+or overwrite changes. No SHAs, texts or credentials are stored.
 unknown or outdated entries read as unset,
 and a store that fails to read or write falls back to asking / to the
 one-time answer. The full specification and inventory is
@@ -370,12 +373,12 @@ no toolchain needed:
 
 ```bash
 # sidebar graph, Timeline, SCM menus, palette
-code   --install-extension dist/git-easy-context-operations-0.4.39.vsix
-codium --install-extension dist/git-easy-context-operations-0.4.39.vsix
+code   --install-extension dist/git-easy-context-operations-0.4.40.vsix
+codium --install-extension dist/git-easy-context-operations-0.4.40.vsix
 
 # recommended graph: the same plus context menus in the built-in Source Control Graph
-code   --install-extension dist/git-easy-context-operations-0.4.39+graph.vsix
-codium --install-extension dist/git-easy-context-operations-0.4.39+graph.vsix
+code   --install-extension dist/git-easy-context-operations-0.4.40+graph.vsix
+codium --install-extension dist/git-easy-context-operations-0.4.40+graph.vsix
 ```
 
 For the recommended graph, allow the proposed API once - inside the editor run **Git
@@ -387,7 +390,7 @@ command line) or `argv.json`, or edit the file yourself:
 { "enable-proposed-api": ["luncat8.git-easy-context-operations"] }
 ```
 
-`dist/git-easy-context-operations-0.4.39.vsix` (no `+graph`) is the Marketplace-safe
+`dist/git-easy-context-operations-0.4.40.vsix` (no `+graph`) is the Marketplace-safe
 build: same commands, but they appear in the sidebar graph, Timeline, the Source
 Control title/repository menus and the palette instead of the graph rows.
 **Git Easy Ops: Why Don't I See the Menus?** tells you which half is missing (and
@@ -461,7 +464,7 @@ do that before publishing).
 | `geco.confirmDestructiveOperations` | `true` | Ask before rewriting/moving/pushing. Saved decisions (below) are only consulted where this switch would otherwise show its question. |
 | `geco.rememberDialogDecisions` | `false` | Allow "(always)" answers to eligible confirmations, managed by **Manage Dialog Decisions...**. Off: nothing is saved or skipped. |
 | `geco.rememberForceDialogDecisions` | `true` | Also allow saved force push, diverged-move and unmerged-delete answers while the master is on. Off keeps saved answers inactive. |
-| `geco.dialogDecisionScope` | `global` | Share saved answers across repositories in this workspace, or use `perRepository`. |
+| `geco.dialogDecisionScope` | `workspace` | Share in this workspace, across workspaces with `global`, or per repository within this workspace with `perRepository`. |
 | `geco.lastPatchFileScope` | `global` | Share the remembered patch file across repositories in this workspace, or use `perRepository`. |
 | `geco.preserveCommitterDateOnReword` | `true` | Keep committer dates when rewording. |
 | `geco.commitPickerLimit` | `50` | Commits listed in the picker. |

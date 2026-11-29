@@ -18,7 +18,7 @@ import {
 	dialogDecisionRows,
 	type DialogDecisionDef,
 	type DialogDecisionId,
-	type StorageScope,
+	type DialogDecisionScope,
 } from '../core/dialogDecisions';
 
 export interface DialogDecisionsDeps {
@@ -26,7 +26,7 @@ export interface DialogDecisionsDeps {
 	masterEnabled(): boolean;
 	forceEnabled(): boolean;
 	/** The active storage scope for saved decisions (`global` | `perRepository`). */
-	scope(): StorageScope;
+	scope(): DialogDecisionScope;
 	/** The repository whose decisions are being edited, if any (canonical key). */
 	repoPath(): string | undefined;
 	/** The raw stored decisions (validated by the core helpers). */
@@ -75,7 +75,7 @@ export class DialogDecisionsProvider implements vscode.TreeDataProvider<DialogDe
 			return [];
 		}
 		const scopeValue = this.deps.scope();
-		const isGlobal = scopeValue === 'global';
+		const isGlobal = scopeValue !== 'perRepository';
 		const repo = this.deps.repoPath();
 		// With a global scope the one shared bucket is edited here regardless of
 		// which (or whether any) repository is open; per-repository scope still
@@ -86,7 +86,7 @@ export class DialogDecisionsProvider implements vscode.TreeDataProvider<DialogDe
 		const nodes: DialogDecisionNode[] = [];
 
 		const scopeLabel = isGlobal
-			? 'Scope: Global — shared across repositories in this workspace'
+			? (scopeValue === 'global' ? 'Scope: Global — shared across workspaces in this profile' : 'Scope: Workspace — shared across repositories in this workspace')
 			: (repo ? `Repository: ${repo}` : 'No Git repository is open');
 		const scope = new vscode.TreeItem(
 			scopeLabel,
@@ -98,10 +98,10 @@ export class DialogDecisionsProvider implements vscode.TreeDataProvider<DialogDe
 		scope.description = master ? 'saved decisions are ON' : 'saved decisions are OFF (geco.rememberDialogDecisions)';
 		scope.tooltip = new vscode.MarkdownString(
 			(isGlobal
-				? 'Decisions are shared across repositories **in this workspace** (scope `global`). '
+				? (scopeValue === 'global' ? 'Decisions are shared across **workspaces in this VS Code profile** (scope `global`). ' : 'Decisions are shared across repositories **in this workspace** (scope `workspace`). ')
 				: repo ? `Decisions are saved for **${repo}** only (scope \`perRepository\`). `
 					: 'Open a Git repository to edit per-repository decisions. ')
-			+ 'Saved answers are stored in workspace state and are not synced. '
+			+ (scopeValue === 'global' ? 'Saved answers are stored in profile-global state and are not Settings Synced. ' : 'Saved answers are stored in workspace state and are not synced. ')
 			+ (master ? 'The master setting is on.' : 'The master setting is off; saved answers are inactive.')
 			+ (forceEnabled ? '' : ' Force-related saved answers are inactive while `geco.rememberForceDialogDecisions` is off.')
 			+ ' Only the named question is skipped; repository checks, recovery points and journaling still run.',

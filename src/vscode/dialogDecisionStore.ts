@@ -1,18 +1,7 @@
-/**
- * Saved dialog decisions, backed by extension *workspace* state.
- *
- * Workspace state is the right home: it belongs to this workspace, is never
- * Settings-Synced to other machines, and stores no setting a user could be
- * tricked into sharing. The stored shape is the versioned raw value the
- * core parser validates (`src/core/dialogDecisions.ts`) — unknown ids,
- * obsolete answers and stale policy versions read as unset.
- *
- * Repository identity: keys are the real path of the repository root the
- * caller passed, so path aliases of the same checkout share one scope. Linked
- * worktrees have distinct roots and therefore separate per-repository scopes. When
- * the real path cannot be taken the resolved absolute path is used — still
- * scoped, still fail-closed, because an empty identity never reads a
- * decision at all (the core enforces that).
+/** Saved decisions use workspaceState for workspace/per-repository scopes and
+ * globalState for the separate profile-wide scope. Neither is Settings Synced.
+ * Existing workspace answers are never silently promoted to global consent.
+ * Real paths identify repositories; an empty identity always fails closed.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -28,7 +17,7 @@ import {
 	type DialogDecisionId,
 	type DialogDecisionMemory,
 	type SavedAnswer,
-	type StorageScope,
+	type DialogDecisionScope,
 } from '../core/dialogDecisions';
 
 /** The canonical key a repository path maps to in the decision store. */
@@ -45,13 +34,18 @@ export function canonicalRepoKey(repoPath: string): string {
 export class WorkspaceDialogDecisionStore implements DialogDecisionMemory {
 	constructor(
 		private readonly state: vscode.Memento,
-		private readonly getScope: () => StorageScope,
+		private readonly globalState: vscode.Memento,
+		private readonly getScope: () => DialogDecisionScope,
 		private readonly onChanged?: () => void,
 	) {}
 
 	/** The raw stored value (already safe to hand to the core helpers). */
 	raw(): unknown {
-		return this.state.get(DIALOG_DECISIONS_STATE_KEY);
+		return this.activeState().get(DIALOG_DECISIONS_STATE_KEY);
+	}
+
+	private activeState(): vscode.Memento {
+		return this.getScope() === 'global' ? this.globalState : this.state;
 	}
 
 	/** Map a repository path onto its storage key for the active scope. */
@@ -71,7 +65,7 @@ export class WorkspaceDialogDecisionStore implements DialogDecisionMemory {
 		if (!repoPath.trim()) {
 			throw new Error('no repository identity to save a decision for');
 		}
-		await this.state.update(DIALOG_DECISIONS_STATE_KEY, withSavedDecision(this.raw(), this.resolveKey(repoPath), id));
+		await this.activeState().update(DIALOG_DECISIONS_STATE_KEY, withSavedDecision(this.raw(), this.resolveKey(repoPath), id));
 		this.onChanged?.();
 	}
 
@@ -79,13 +73,13 @@ export class WorkspaceDialogDecisionStore implements DialogDecisionMemory {
 		if (!repoPath.trim()) {
 			return;
 		}
-		await this.state.update(DIALOG_DECISIONS_STATE_KEY, withoutSavedDecision(this.raw(), this.resolveKey(repoPath), id));
+		await this.activeState().update(DIALOG_DECISIONS_STATE_KEY, withoutSavedDecision(this.raw(), this.resolveKey(repoPath), id));
 		this.onChanged?.();
 	}
 
-	/** Every repository's decisions in this workspace — the clear-all scope. */
+	/** Clear every bucket in the active storage (workspace or profile-global). */
 	async clearAll(): Promise<void> {
-		await this.state.update(DIALOG_DECISIONS_STATE_KEY, serializeDialogDecisions({}));
+		await this.activeState().update(DIALOG_DECISIONS_STATE_KEY, serializeDialogDecisions({}));
 		this.onChanged?.();
 	}
 }

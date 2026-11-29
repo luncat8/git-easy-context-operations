@@ -21,7 +21,7 @@ import {
 	dialogDecisionRows,
 	explainStoredDecisions,
 } from './dialogDecisions';
-import type { StorageScope } from './config';
+import type { DialogDecisionScope } from './config';
 
 /** One setting's effective value plus where it comes from. */
 export interface SettingFact<T> {
@@ -43,7 +43,7 @@ export interface DialogDecisionDebugInput {
 	storagePath: string | undefined;
 	rememberDialogDecisions: SettingFact<boolean>;
 	rememberForceDialogDecisions: SettingFact<boolean>;
-	dialogDecisionScope: SettingFact<StorageScope>;
+	dialogDecisionScope: SettingFact<DialogDecisionScope>;
 	confirmDestructiveOperations: SettingFact<boolean>;
 	activeRepo: string | undefined;
 	/** The bucket dialogs read right now; undefined when none can be resolved. */
@@ -63,7 +63,7 @@ function settingLine(key: string, fact: SettingFact<unknown>): string {
 
 function formatRaw(raw: unknown): string[] {
 	if (raw === undefined) {
-		return ['  (not set — nothing has ever been saved in this workspace)'];
+		return ['  (not set — nothing has been saved in this storage)'];
 	}
 	try {
 		return JSON.stringify(raw, null, 2).split('\n').map((line) => `  ${line}`);
@@ -78,23 +78,19 @@ export function formatDialogDecisionDebugReport(input: DialogDecisionDebugInput)
 	lines.push(`generated ${input.generatedAt} | extension ${input.extensionVersion} | VS Code ${input.vscodeVersion} | ${input.platform}`);
 	lines.push(RULE);
 	lines.push('How this state is scoped');
-	lines.push('  * Saved answers live in the workspaceState of THIS workspace only.');
-	lines.push('  * A window opened on a different folder (or a different .code-workspace');
-	lines.push('    file) has its own storage — decisions never cross between them.');
-	lines.push('  * Two windows on the SAME workspace share one state.vscdb on disk, but');
-	lines.push('    each window keeps its own in-memory copy until it reloads: a decision');
-	lines.push('    saved in one window appears in the other only after a reload, and a');
-	lines.push('    save from a stale window can overwrite the other one.');
-	lines.push('  * Scope "global" means one bucket for every repository in this');
-	lines.push('    workspace — never across windows, workspaces or machines.');
+	lines.push('  * Scope workspace uses workspaceState; perRepository uses separate');
+	lines.push('    buckets in that same workspace. The old global bucket is now workspace.');
+	lines.push('  * Scope global uses a separate globalState bucket shared across project');
+	lines.push('    folders in this VS Code profile, not Settings Synced to other machines.');
+	lines.push('  * Existing workspace answers are never automatically promoted to global.');
+	lines.push('  * Windows may have stale state; concurrent saves can overwrite each other.');
 	lines.push(RULE);
 	lines.push('Workspace');
 	lines.push(`  ${pad('name')} ${input.workspaceName ?? '(none)'}`);
 	lines.push(`  ${pad('workspace file')} ${input.workspaceFile ?? '(folder workspace — no .code-workspace file)'}`);
 	lines.push(`  ${pad('folders')} ${input.workspaceFolders.length ? input.workspaceFolders.join(', ') : '(none)'}`);
 	lines.push(`  ${pad('storage folder')} ${input.storagePath ?? '(none)'}`);
-	lines.push('    ^ compare this line between windows: the same path means the same');
-	lines.push('      decisions, a different path means different decisions.');
+	lines.push('    ^ workspace storage only; global scope uses profile-global state instead.');
 	lines.push('');
 	lines.push('Settings (effective value, and where it is set)');
 	lines.push(settingLine('geco.rememberDialogDecisions', input.rememberDialogDecisions));
@@ -103,7 +99,7 @@ export function formatDialogDecisionDebugReport(input: DialogDecisionDebugInput)
 	lines.push(settingLine('geco.confirmDestructiveOperations', input.confirmDestructiveOperations));
 	lines.push('');
 	lines.push("This window's decision key");
-	lines.push(`  ${pad('scope', 19)}: ${input.dialogDecisionScope.value === 'global' ? 'global — one bucket for every repository in this workspace' : 'perRepository — one bucket per repository'}`);
+	lines.push(`  ${pad('scope', 19)}: ${input.dialogDecisionScope.value === 'global' ? 'global — one bucket across workspaces in this profile' : input.dialogDecisionScope.value === 'workspace' ? 'workspace — one bucket for every repository in this workspace' : 'perRepository — one bucket per repository in this workspace'}`);
 	lines.push(`  ${pad('active repository', 19)}: ${input.activeRepo ?? '(none)'}`);
 	if (input.effectiveKey) {
 		lines.push(`  ${pad('effective bucket', 19)}: ${input.effectiveKey}`);
@@ -111,7 +107,7 @@ export function formatDialogDecisionDebugReport(input: DialogDecisionDebugInput)
 		lines.push(`  ${pad('effective bucket', 19)}: (none — no active repository; decisions cannot be read or written)`);
 	}
 	lines.push('');
-	lines.push(`Stored value (workspaceState key "${DIALOG_DECISIONS_STATE_KEY}")`);
+	lines.push(`Stored value (${input.dialogDecisionScope.value === 'global' ? 'globalState' : 'workspaceState'} key "${DIALOG_DECISIONS_STATE_KEY}")`);
 	lines.push(...formatRaw(input.raw));
 	lines.push('');
 	lines.push('What the parser keeps — every bucket, every entry');
@@ -136,7 +132,7 @@ export function formatDialogDecisionDebugReport(input: DialogDecisionDebugInput)
 	}
 	if (byBucket.size > 0) {
 		lines.push('  Only the effective bucket is read with the current scope; the others');
-		lines.push('  become active if the scope setting changes.');
+		lines.push('  may become active if the scope setting changes within this storage.');
 	}
 	lines.push('');
 	lines.push('Saved rows in the effective bucket (what the management view shows)');

@@ -16,7 +16,7 @@ import {
 	decisionRepoKey,
 	parseDialogDecisions,
 	type DialogDecisionId,
-	type StorageScope,
+	type DialogDecisionScope,
 } from '../../core/dialogDecisions';
 import { WorkspaceDialogDecisionStore } from '../../vscode/dialogDecisionStore';
 
@@ -38,7 +38,7 @@ class FakeMemento implements vscode.Memento {
 }
 
 const stored = (memento: FakeMemento) => parseDialogDecisions(memento.get(DIALOG_DECISIONS_STATE_KEY));
-const make = (scope: StorageScope) => new WorkspaceDialogDecisionStore(new FakeMemento(), () => scope);
+const make = (scope: DialogDecisionScope) => new WorkspaceDialogDecisionStore(new FakeMemento(), new FakeMemento(), () => scope);
 
 describe('dialog decision store - scope', () => {
 	it('decisionRepoKey maps global scope to the shared key, regardless of repository', () => {
@@ -49,7 +49,7 @@ describe('dialog decision store - scope', () => {
 	});
 
 	it('global scope shares one answer across repositories', async () => {
-		const store = make('global');
+		const store = make('workspace');
 		assert.equal(await store.get(repoA, decision), undefined);
 		await store.save(repoA, decision);
 		// Saved on repoA, read back from repoB (and a third path): all "yes".
@@ -82,7 +82,7 @@ describe('dialog decision store - scope', () => {
 	});
 
 	it('reset and clearAll honour the active scope', async () => {
-		const store = make('global');
+		const store = make('workspace');
 		await store.save(repoA, decision);
 		await store.reset(repoA, decision);
 		assert.equal(await store.get(repoA, decision), undefined);
@@ -94,8 +94,8 @@ describe('dialog decision store - scope', () => {
 
 	it('changing scope isolates the buckets (global answers are not reused per-repo)', async () => {
 		const memento = new FakeMemento();
-		let scope: StorageScope = 'global';
-		const store = new WorkspaceDialogDecisionStore(memento, () => scope);
+		let scope: DialogDecisionScope = 'workspace';
+		const store = new WorkspaceDialogDecisionStore(memento, new FakeMemento(), () => scope);
 		await store.save(repoA, decision);
 		// Flip to per-repository: the previously global answer is not visible under repoA.
 		scope = 'perRepository';
@@ -103,4 +103,44 @@ describe('dialog decision store - scope', () => {
 		// And the global bucket is still physically present, just unscoped.
 		assert.equal(stored(memento)[GLOBAL_DECISION_KEY]?.[decision]?.answer, 'yes');
 	});
+	it('global shares across workspaces but never promotes legacy workspace decisions', async () => {
+		const global = new FakeMemento();
+		const workspaceA = new FakeMemento();
+		const workspaceB = new FakeMemento();
+		let scope: DialogDecisionScope = 'workspace';
+		const a = new WorkspaceDialogDecisionStore(workspaceA, global, () => scope);
+		const b = new WorkspaceDialogDecisionStore(workspaceB, global, () => scope);
+		await a.save(repoA, decision);
+		assert.equal(b.get(repoB, decision), undefined);
+		scope = 'global';
+		assert.equal(a.get(repoA, decision), undefined, 'legacy approvals must not silently expand');
+		await a.save(repoA, decision);
+		assert.equal(b.get(repoB, decision), 'yes');
+		await b.reset(repoB, decision);
+		assert.equal(a.get(repoA, decision), undefined);
+		await a.save(repoA, decision);
+		await b.clearAll();
+		assert.equal(a.get(repoA, decision), undefined);
+		scope = 'workspace';
+		assert.equal(a.get(repoA, decision), 'yes', 'global clear preserves workspace answers');
+		assert.equal(b.get(repoB, decision), undefined);
+	});
+
+	it('workspace and per-repository buckets remain separate after upgrade', async () => {
+		const workspace = new FakeMemento();
+		const global = new FakeMemento();
+		let scope: DialogDecisionScope = 'workspace';
+		const store = new WorkspaceDialogDecisionStore(workspace, global, () => scope);
+		await store.save(repoA, decision);
+		scope = 'perRepository';
+		assert.equal(store.get(repoA, decision), undefined);
+		await store.save(repoA, 'squash.confirm');
+		scope = 'workspace';
+		assert.equal(store.get(repoB, decision), 'yes');
+		assert.equal(store.get(repoB, 'squash.confirm'), undefined);
+		await store.clearAll();
+		scope = 'perRepository';
+		assert.equal(store.get(repoA, 'squash.confirm'), undefined);
+	});
+
 });

@@ -307,7 +307,7 @@ export class Controller {
 			return { confirmed: await this.ui.confirm(message, options), saved: false };
 		}
 		if (saved === 'yes') {
-			this.ui.log(`Saved decision: "${def.action}" was answered "always ${def.confirmLabel}" for ${this.settings.dialogDecisionScope === 'global' ? 'all repositories in this workspace' : 'this repository'} — skipping its confirmation (Manage Dialog Decisions… can reset it).`);
+			this.ui.log(`Saved decision: "${def.action}" was answered "always ${def.confirmLabel}" for ${this.settings.dialogDecisionScope === 'global' ? 'all workspaces in this VS Code profile' : this.settings.dialogDecisionScope === 'workspace' ? 'all repositories in this workspace' : 'this repository'} — skipping its confirmation (Manage Dialog Decisions… can reset it).`);
 			return { confirmed: true, saved: true };
 		}
 		if (!this.ui.choose) {
@@ -317,7 +317,7 @@ export class Controller {
 		const chosen = await this.ui.choose(message, {
 			detail: [
 				options?.detail ?? '',
-				`"${confirmLabel} (always)" saves this answer for ${this.settings.dialogDecisionScope === 'global' ? 'all repositories in this workspace' : 'this repository'} while "Remember dialog decisions" is on. It skips only this question — repository checks, recovery points and journaling still run. Reset it any time with "Git Easy Ops: Manage Dialog Decisions…".`,
+				`"${confirmLabel} (always)" saves this answer for ${this.settings.dialogDecisionScope === 'global' ? 'all workspaces in this VS Code profile' : this.settings.dialogDecisionScope === 'workspace' ? 'all repositories in this workspace' : 'this repository'} while "Remember dialog decisions" is on. It skips only this question — repository checks, recovery points and journaling still run. Reset it any time with "Git Easy Ops: Manage Dialog Decisions…".`,
 			].filter(Boolean).join('\n\n'),
 			choices: [
 				{ label: confirmLabel, value: 'once', primary: true },
@@ -328,7 +328,7 @@ export class Controller {
 		if (chosen === 'always') {
 			try {
 				await store.save(repoPath, id);
-				this.ui.log(`Saved decision: "${def.action}" is now "always ${def.confirmLabel}" for ${this.settings.dialogDecisionScope === 'global' ? 'all repositories in this workspace' : 'this repository'}.`);
+				this.ui.log(`Saved decision: "${def.action}" is now "always ${def.confirmLabel}" for ${this.settings.dialogDecisionScope === 'global' ? 'all workspaces in this VS Code profile' : this.settings.dialogDecisionScope === 'workspace' ? 'all repositories in this workspace' : 'this repository'}.`);
 			} catch (error) {
 				this.ui.log(`Saved decisions: saving "${id}" failed (${toErrorMessage(error)}); continuing with the one-time answer only.`);
 				await this.ui.message('warn', `The "${def.action}" answer could not be saved, so it applies this once only.`, 'See the Git Easy Ops output log for the reason.');

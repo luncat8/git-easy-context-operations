@@ -10,7 +10,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Controller, type PatchFileMemory, type RewordFlow } from './core/controller';
 import { createGitExec, createProcessExec, type GitExec } from './core/gitRunner';
-import type { Settings, StorageScope } from './core/config';
+import type { Settings, DialogDecisionScope } from './core/config';
 import { HIDDEN_MENU_ITEMS_FULL_KEY, HIDDEN_MENU_ITEMS_SETTING, contextKeysFor, defaultHiddenIds, effectiveHiddenList, parseHiddenItems } from './core/menuVisibility';
 import { GRAPH_MENU_VISIBLE_CONTEXT_KEY, isGraphMenuVisible } from './core/graphMenu';
 import { reportWithoutWaiting } from './core/ui';
@@ -21,7 +21,7 @@ import { GecoHistoryProvider, GecoTreeItem } from './vscode/treeView';
 import { MenuEditorProvider, commandTitlesFromManifest, type MenuEditorNode } from './vscode/menuEditorTree';
 import { DialogDecisionsProvider, type DecisionRowNode } from './vscode/dialogDecisionsTree';
 import { WorkspaceDialogDecisionStore, canonicalRepoKey } from './vscode/dialogDecisionStore';
-import { countDecisionRepositories, dialogDecisionById, isForceDecision, DIALOG_DECISIONS_STATE_KEY, GLOBAL_DECISION_KEY, type DialogDecisionId } from './core/dialogDecisions';
+import { countDecisionRepositories, dialogDecisionById, isForceDecision, GLOBAL_DECISION_KEY, type DialogDecisionId } from './core/dialogDecisions';
 import { formatDialogDecisionDebugReport, type SettingFact } from './core/dialogDecisionDebug';
 import { applyMenuContext } from './vscode/menuContext';
 import { loadGitApi, repositoryPaths, resolveRepoPath, type GitApiLike } from './vscode/repository';
@@ -212,19 +212,25 @@ export function activate(context: vscode.ExtensionContext): void {
 		},
 	};
 
-	// Saved dialog decisions: workspace state, never synced, scoped by the
-	// `geco.dialogDecisionScope` setting (per repository, or one global bucket
-	// shared by every repository). The store is shared by every rebuilt
-	// runtime; its change hook repaints the management view (declared further
-	// down).
+	// The view uses the current scope; runtime stores capture their scope so an
+	// open confirmation cannot save to a different scope than it described.
 	let dialogDecisionsView: DialogDecisionsProvider | undefined;
 	const dialogDecisionStore = new WorkspaceDialogDecisionStore(
 		context.workspaceState,
+		context.globalState,
 		() => readSettings().dialogDecisionScope,
 		() => dialogDecisionsView?.refresh(),
 	);
 
-	let runtime = buildRuntime(readSettings(), ui, () => scheduleRefresh('an operation changed the repository', true), lastPatchFile, dialogDecisionStore);
+	const createRuntime = () => {
+		const settings = readSettings();
+		// An open confirmation must save to the scope named in that prompt,
+		// even if settings change while the user is deciding.
+		const store = new WorkspaceDialogDecisionStore(context.workspaceState, context.globalState,
+			() => settings.dialogDecisionScope, () => dialogDecisionsView?.refresh());
+		return buildRuntime(settings, ui, () => scheduleRefresh('an operation changed the repository', true), lastPatchFile, store);
+	};
+	let runtime = createRuntime();
 
 	const createdTree = new GecoHistoryProvider({
 		controller: () => runtime.controller,
@@ -341,19 +347,18 @@ export function activate(context: vscode.ExtensionContext): void {
 	// direction) never asks.
 	//
 	// The active storage scope decides the repository identity a decision is
-	// saved under. With `global` scope the one shared bucket is used and an
-	// answer applies to every repository (and can be managed with no
-	// repository open); with `perRepository` scope a saved answer is kept
-	// per repository, so managing it still needs an open repository.
+	// saved under. The `global` and `workspace` scopes use a shared bucket in
+	// separate stores and can be managed with no repository open;
+	// `perRepository` needs an open repository.
 	const decisionRepoKeyFor = (): string | undefined => {
 		const scope = readSettings().dialogDecisionScope;
-		if (scope === 'global') {
+		if (scope !== 'perRepository') {
 			return GLOBAL_DECISION_KEY;
 		}
 		return activeRepo ? canonicalRepoKey(activeRepo) : undefined;
 	};
 	const decisionScopeLabel = (): string =>
-		readSettings().dialogDecisionScope === 'global' ? 'every repository in this workspace' : `this repository (${canonicalRepoKey(activeRepo ?? '')})`;
+		readSettings().dialogDecisionScope === 'global' ? 'every workspace in this VS Code profile' : readSettings().dialogDecisionScope === 'workspace' ? 'every repository in this workspace' : `this repository (${canonicalRepoKey(activeRepo ?? '')})`;
 	// "Debug Saved Dialog Decisions..." - a pasteable dump of everything that
 	// decides whether a saved "(always)" is in effect: the settings and where
 	// each is set, this window's storage folder and bucket key, the raw
@@ -382,14 +387,15 @@ export function activate(context: vscode.ExtensionContext): void {
 			storagePath: context.storageUri?.fsPath,
 			rememberDialogDecisions: fact<boolean>('rememberDialogDecisions'),
 			rememberForceDialogDecisions: fact<boolean>('rememberForceDialogDecisions'),
-			dialogDecisionScope: fact<StorageScope>('dialogDecisionScope'),
+			dialogDecisionScope: fact<DialogDecisionScope>('dialogDecisionScope'),
 			confirmDestructiveOperations: fact<boolean>('confirmDestructiveOperations'),
 			activeRepo,
 			effectiveKey: decisionRepoKeyFor(),
-			raw: context.workspaceState.get(DIALOG_DECISIONS_STATE_KEY),
+			raw: dialogDecisionStore.raw(),
 		});
 	};
 	const enableDialogDecision = async (id: DialogDecisionId): Promise<boolean> => {
+		const scope = readSettings().dialogDecisionScope;
 		const key = decisionRepoKeyFor();
 		if (!key) {
 			return false;
@@ -418,6 +424,7 @@ export function activate(context: vscode.ExtensionContext): void {
 				return false;
 			}
 		}
+		if (readSettings().dialogDecisionScope !== scope || decisionRepoKeyFor() !== key) { return false; }
 		await dialogDecisionStore.save(key, id);
 		output.appendLine(`Saved decision enabled: "${def.action}" -> always "${def.confirmLabel}" for ${decisionScopeLabel()}.`);
 		return true;
@@ -693,17 +700,19 @@ export function activate(context: vscode.ExtensionContext): void {
 		}),
 		vscode.commands.registerCommand('geco.dialogDecisionsClearAll', async () => {
 			// A fresh, never-rememberable confirmation with the full scope in
-			// the text: this clears every repository in this workspace, not
-			// just the one in the view, and it does not touch the master switch.
+			// the text: this clears all buckets in the active storage, not just
+			// the one in the view, and does not touch the master switch.
+			const scope = readSettings().dialogDecisionScope;
+			const area = scope === 'global' ? 'this VS Code profile (all workspaces)' : 'this workspace (all repositories, including the workspace bucket)';
 			const repositories = countDecisionRepositories(dialogDecisionStore.raw());
 			if (repositories === 0) {
-				reportWithoutWaiting(() => vscode.window.showInformationMessage('Git Easy Ops: there are no saved dialog decisions in this workspace.'));
+				reportWithoutWaiting(() => vscode.window.showInformationMessage(`Git Easy Ops: there are no saved dialog decisions in ${area}.`));
 				return;
 			}
 			const accept: vscode.MessageItem = { title: 'Clear All Saved Decisions' };
 			const cancel: vscode.MessageItem = { title: 'Cancel', isCloseAffordance: true };
 			const chosen = await vscode.window.showWarningMessage(
-				`Clear every saved dialog decision in this workspace (${repositories} repositor${repositories === 1 ? 'y' : 'ies'})?`,
+				`Clear every saved dialog decision in ${area} (${repositories} saved bucket${repositories === 1 ? '' : 's'})?`,
 				{
 					modal: true,
 					detail: 'Every question returns to "Default (not enabled)" and will be asked again. The "Remember dialog decisions" setting itself is not changed.',
@@ -714,8 +723,9 @@ export function activate(context: vscode.ExtensionContext): void {
 			if (chosen !== accept) {
 				return;
 			}
+			if (readSettings().dialogDecisionScope !== scope) { return; }
 			await dialogDecisionStore.clearAll();
-			output.appendLine('Saved dialog decisions cleared for every repository in this workspace.');
+			output.appendLine(`Saved dialog decisions cleared in ${area}.`);
 			dialogDecisionsProvider.refresh();
 			reportWithoutWaiting(() => vscode.window.showInformationMessage('Git Easy Ops: all saved dialog decisions were cleared.'));
 		}),
@@ -806,7 +816,7 @@ export function activate(context: vscode.ExtensionContext): void {
 			if (!affectsGeco(event)) {
 				return;
 			}
-			runtime = buildRuntime(readSettings(), ui, () => scheduleRefresh('an operation changed the repository', true), lastPatchFile, dialogDecisionStore);
+			runtime = createRuntime();
 			output.appendLine('Settings reloaded.');
 			scheduleRefresh('settings changed');
 			// Hidden-menu items changed here or in another window: converge.

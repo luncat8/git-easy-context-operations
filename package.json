@@ -2,7 +2,7 @@
   "name": "git-easy-context-operations",
   "displayName": "Git Easy Context Operations",
   "description": "Right-click a commit in the Source Control sidebar graph to reword it, fast-forward main (keeping the old tip as a backup branch), force-push safely, create/rename/delete branches, and apply a patch at its proper base.",
-  "version": "0.4.39",
+  "version": "0.4.40",
   "icon": "resources/icon.png",
   "publisher": "luncat8",
   "license": "MIT",
@@ -847,7 +847,7 @@
         "geco.rememberDialogDecisions": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Allow eligible dialog answers to be saved and reused for the same question, managed in [Git Easy Ops: Manage Dialog Decisions...](command:geco.manageDialogDecisions). Off by default: dialogs neither save nor skip answers while off; the management view can still prepare inactive answers. Saved answers live in workspace state (never synced); Undo and other non-repeatable questions cannot be saved. Force-related questions are also controlled by `geco.rememberForceDialogDecisions`.",
+          "markdownDescription": "Allow eligible dialog answers to be saved and reused for the same question, managed in [Git Easy Ops: Manage Dialog Decisions...](command:geco.manageDialogDecisions). Off by default: dialogs neither save nor skip answers while off; the management view can still prepare inactive answers. Saved answers live in workspace state or profile-global state depending on scope (not Settings Synced); Undo and other non-repeatable questions cannot be saved. Force-related questions are also controlled by `geco.rememberForceDialogDecisions`.",
           "order": 3
         },
         "geco.rememberForceDialogDecisions": {
@@ -859,15 +859,17 @@
         "geco.dialogDecisionScope": {
           "type": "string",
           "enum": [
+            "workspace",
             "global",
             "perRepository"
           ],
           "enumDescriptions": [
-            "One shared set of saved answers for repositories in this workspace. Saving \"Rename (always)\" answers that question across these repositories.",
-            "Keep a separate set of saved answers per repository, as in earlier versions."
+            "One shared set of answers for repositories in this workspace (formerly called global).",
+            "One shared set of answers across workspaces in this VS Code profile. Not Settings Synced.",
+            "Separate answers per repository within this workspace."
           ],
-          "default": "global",
-          "markdownDescription": "Scope of saved dialog answers. **global** shares one bucket across repositories in this workspace; **perRepository** keeps them separate per repo. Saved answers do not carry across workspaces or sync to other machines. The master setting `geco.rememberDialogDecisions` still gates saving.",
+          "default": "workspace",
+          "markdownDescription": "Scope of saved dialog answers. **workspace** (formerly global) preserves the old workspace-wide bucket; **global** shares a separate bucket across project folders in this VS Code profile; **perRepository** separates repositories within this workspace. Old answers are not automatically promoted to global. Settings Sync does not sync these answers. The master setting `geco.rememberDialogDecisions` still applies.",
           "order": 5
         },
         "geco.forcePushMode": {

@@ -1,5 +1,5 @@
-import type { StorageScope } from './config';
-export type { StorageScope } from './config';
+import type { DialogDecisionScope } from './config';
+export type { DialogDecisionScope } from './config';
 
 /**
  * Saved dialog decisions — the typed registry, the stored shape and the
@@ -189,8 +189,8 @@ export const DIALOG_DECISIONS_FORMAT_VERSION = 1;
 export const GLOBAL_DECISION_KEY = '__geco_global__';
 
 /** Resolve the storage key a decision maps to under the active scope. */
-export function decisionRepoKey(repoPath: string, scope: StorageScope): string {
-	return scope === 'global' ? GLOBAL_DECISION_KEY : normalizeRepoKey(repoPath);
+export function decisionRepoKey(repoPath: string, scope: DialogDecisionScope): string {
+	return scope !== 'perRepository' ? GLOBAL_DECISION_KEY : normalizeRepoKey(repoPath);
 }
 
 export interface StoredDialogDecision {
@@ -409,8 +409,8 @@ export function countDecisionRepositories(raw: unknown): number {
 
 /**
  * The pluggable store the controller and the management view talk to.
- * Production backs it with extension workspace state (per workspace, never
- * synced); tests back it with {@link InMemoryDialogDecisionStore}. Any
+ * Production backs it with workspace or profile-global extension state (never
+ * Settings Synced); tests back it with {@link InMemoryDialogDecisionStore}. Any
  * method may throw — callers treat a failed read as "ask" and a failed
  * write as "the one-time answer still stands, nothing was saved".
  */

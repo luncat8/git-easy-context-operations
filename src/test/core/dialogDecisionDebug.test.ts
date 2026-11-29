@@ -33,13 +33,24 @@ describe('dialog decisions debug report', () => {
 	it('names the storage folder, the settings sources and the effective bucket', () => {
 		const report = formatDialogDecisionDebugReport(base());
 		assert.match(report, /storage folder\s+\/home\/user\/.*workspaceStorage\/abc123/);
-		assert.match(report, /compare this line between windows/);
+		assert.match(report, /global scope uses profile-global state/);
 		assert.match(report, /geco\.rememberDialogDecisions\s+= true\s+\[workspace\]/);
 		assert.match(report, /geco\.rememberForceDialogDecisions\s+= true\s+\[default\]/);
 		assert.match(report, /geco\.dialogDecisionScope\s+= global\s+\[default\]/);
 		assert.match(report, /effective bucket\s+: __geco_global__/);
 		assert.match(report, /folder workspace/, 'a folder workspace says so');
 		assert.match(report, /extension 0\.4\.39 \| VS Code 1\.103\.0 \| linux x64/);
+	});
+
+	it('reports the active state store for global and workspace scopes', () => {
+		const globalReport = formatDialogDecisionDebugReport(base());
+		assert.match(globalReport, /global — one bucket across workspaces in this profile/);
+		assert.match(globalReport, /Stored value \(globalState key/);
+		const workspaceReport = formatDialogDecisionDebugReport(base({
+			dialogDecisionScope: { value: 'workspace', where: 'default' },
+		}));
+		assert.match(workspaceReport, /workspace — one bucket for every repository in this workspace/);
+		assert.match(workspaceReport, /Stored value \(workspaceState key/);
 	});
 
 	it('reports a .code-workspace file when there is one', () => {
@@ -78,7 +89,7 @@ describe('dialog decisions debug report', () => {
 
 	it('says when nothing has ever been saved', () => {
 		const report = formatDialogDecisionDebugReport(base());
-		assert.match(report, /\(not set — nothing has ever been saved in this workspace\)/);
+		assert.match(report, /\(not set — nothing has been saved in this storage\)/);
 		assert.match(report, /nothing stored yet under this key/);
 		assert.match(report, /\(none — every row is Default, so no dialog is skipped\)/);
 	});
@@ -99,7 +110,7 @@ describe('dialog decisions debug report', () => {
 			dialogDecisionScope: { value: 'perRepository', where: 'user' },
 			effectiveKey: '/ws/demo/repo',
 		}));
-		assert.match(report, /scope\s+: perRepository — one bucket per repository/);
+		assert.match(report, /scope\s+: perRepository — one bucket per repository in this workspace/);
 		assert.match(report, /effective bucket\s+: \/ws\/demo\/repo/);
 		assert.match(report, /geco\.dialogDecisionScope\s+= perRepository\s+\[user\]/);
 	});
