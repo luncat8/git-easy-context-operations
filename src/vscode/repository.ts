@@ -8,6 +8,7 @@
  */
 import * as vscode from 'vscode';
 import * as path from 'node:path';
+import { isInside, resolveMenuRepoPath } from '../core/args';
 
 export interface GitRepositoryLike {
 	rootUri: vscode.Uri;
@@ -50,12 +51,13 @@ export async function resolveRepoPath(api: GitApiLike | undefined, args: readonl
 	const fromArgs = repoPathFromArgs(args) ?? hint;
 
 	if (fromArgs) {
-		const normalized = path.resolve(fromArgs);
-		if (known.length === 0 || known.some((repo) => isInside(repo, normalized))) {
-			return normalized;
-		}
-		// The menu said one repository, VS Code knows others: trust the menu.
-		return normalized;
+		// A tree node and a graph provider name the repository itself; the
+		// Timeline names a file (or a folder). Anything inside a known
+		// repository must resolve to that repository's root: git refuses a
+		// file as its working directory, and a saved "(always)" decision is
+		// keyed by the root's canonical path, so a file path would write the
+		// answer into a bucket no dialog ever reads.
+		return resolveMenuRepoPath(fromArgs, known);
 	}
 
 	const activeFile = vscode.window.activeTextEditor?.document.uri;
@@ -143,9 +145,4 @@ function repoPathFromArgs(args: readonly unknown[]): string | undefined {
 		}
 	}
 	return undefined;
-}
-
-function isInside(parent: string, child: string): boolean {
-	const relative = path.relative(parent, child);
-	return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }

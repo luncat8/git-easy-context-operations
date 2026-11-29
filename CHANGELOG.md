@@ -4,6 +4,33 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
+## 0.4.39
+
+### Added
+
+- **Git Easy Ops: Debug Saved Dialog Decisions** - a pasteable report for
+  "the *(always)* answer did not stick": it prints where this window's
+  decisions live (the workspace's own storage folder, plus how VS Code
+  windows share - or do not share - that state), every decision setting
+  with where its effective value comes from (user / workspace / default),
+  the bucket key dialogs read right now, the raw stored JSON verbatim, a
+  keep/ignore verdict for every stored entry (unknown ids, stale
+  `policyVersion`s and junk shapes are named instead of silently reading
+  as unset), and the rows the management view shows. The report goes to
+  the Output channel and onto the clipboard, ready to paste into a chat.
+
+### Fixed
+
+- **Commands invoked from the Timeline no longer run against a file
+  path.** A menu argument that names a file inside an open repository (the
+  Timeline hands over the file's URI) now resolves to that repository's
+  root: git refuses a file as its working directory, and with
+  `geco.dialogDecisionScope` set to `perRepository` a saved *(always)*
+  answer keyed by the file path landed in a bucket no dialog ever read, so
+  the same question was asked again from the sidebar. The active
+  repository is also guarded against ever becoming a file path, so the
+  decision view's bucket key cannot be poisoned either.
+
 ## 0.4.38
 
 ### Added

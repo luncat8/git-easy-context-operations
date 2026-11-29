@@ -5,7 +5,8 @@
  */
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import { branchFromValue, isGecoTreeNode, isShaLike, looksLikeBranch, resolveMenuArgs } from '../../core/args';
+import * as path from 'node:path';
+import { branchFromValue, isGecoTreeNode, isInside, isShaLike, looksLikeBranch, resolveMenuArgs, resolveMenuRepoPath } from '../../core/args';
 
 const SHA = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 
@@ -181,5 +182,55 @@ describe('args - branchFromValue', () => {
 		for (const value of [undefined, null, 42, {}, [], '', '   ', SHA, 'refs/tags/v1', 'refs/remotes/origin/main', 'file:///x', 'a b', '-bad', 'a..b']) {
 			assert.equal(branchFromValue(value), undefined, `${JSON.stringify(value)} should not look like a branch`);
 		}
+	});
+});
+
+describe('args - isInside', () => {
+	it('treats the same path and anything below it as inside', () => {
+		const root = path.resolve('fixture-ws', 'repo');
+		assert.equal(isInside(root, root), true);
+		assert.equal(isInside(root, path.join(root, 'src', 'a.ts')), true);
+		assert.equal(isInside(root, path.resolve('fixture-ws', 'other')), false);
+		assert.equal(isInside(root, path.resolve('fixture-ws')), false);
+	});
+});
+
+describe('args - resolveMenuRepoPath', () => {
+	const root = path.resolve('fixture-ws');
+	const repo = path.join(root, 'repo');
+	const nested = path.join(repo, 'nested');
+
+	it('returns an exact known repository unchanged', () => {
+		assert.equal(resolveMenuRepoPath(repo, [repo]), repo);
+	});
+
+	it('resolves a file inside a known repository to the repository root', () => {
+		// The Timeline hands over a file's path: git refuses a file as its
+		// working directory, and the per-repository decision bucket is the
+		// root's canonical path, so a file would write the answer into a
+		// bucket no dialog ever reads.
+		assert.equal(resolveMenuRepoPath(path.join(repo, 'src', 'a.ts'), [repo]), repo);
+	});
+
+	it('resolves a subfolder inside a known repository to the repository root', () => {
+		assert.equal(resolveMenuRepoPath(path.join(repo, 'src'), [repo]), repo);
+	});
+
+	it('prefers the deepest repository when repositories are nested', () => {
+		assert.equal(resolveMenuRepoPath(path.join(nested, 'file.txt'), [repo, nested]), nested);
+	});
+
+	it('trusts the menu when the path is outside every known repository', () => {
+		const outside = path.join(root, 'elsewhere');
+		assert.equal(resolveMenuRepoPath(outside, [repo]), outside);
+	});
+
+	it('trusts the menu when no repository is known yet', () => {
+		const file = path.join(repo, 'a.txt');
+		assert.equal(resolveMenuRepoPath(file, []), file);
+	});
+
+	it('normalises the path before comparing', () => {
+		assert.equal(resolveMenuRepoPath(path.join(repo, 'x', '..', 'a.txt'), [repo]), repo);
 	});
 });

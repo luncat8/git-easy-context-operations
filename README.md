@@ -97,8 +97,13 @@ and VSCodium, no proposed API needed for the default install.
   next time; **Git Easy Ops: Manage Dialog Decisions...**
   shows every question's state, with per-row reset and clear-all. Undo and
   other non-repeatable questions can never be saved. By default the saved
-  answers are shared across repositories **in the current workspace** (TODO update readme)
-  (`geco.dialogDecisionScope`); set it to `perRepository` for separate buckets.
+  answers are shared across repositories **in the current workspace**
+  (`geco.dialogDecisionScope`); set it to `perRepository` for separate
+  buckets. The answers are kept in that workspace's own storage: they never
+  cross to a window opened on a different folder, and a second window on
+  the same folder sees them only after a reload. If a saved answer seems
+  to have no effect, run **Git Easy Ops: Debug Saved Dialog Decisions** -
+  it copies a report of the stored state to the clipboard.
   `geco.rememberForceDialogDecisions` controls whether force push, diverged
   moves and unmerged-branch deletion also offer and use saved answers; it
   requires the master switch. Force-push modes remain separate. The patch file
@@ -137,7 +142,7 @@ The built-in **Source Control Graph** needs a proposed VS Code API
 (`contribSourceControlHistoryItemMenu`), which a published extension cannot
 declare - so the repository ships a second build for it. *Install* from -graph.vsix to enable it.
 That build reports itself as `<version>+graph` in the Extensions view (e.g.
-`0.4.38+graph`); the distinct version is what makes VS Code offer the
+`0.4.39+graph`); the distinct version is what makes VS Code offer the
 *Restart Extensions* / *Reload Window* prompt after installing it over the
 publishable build - accept it, otherwise the previous build keeps running.
 

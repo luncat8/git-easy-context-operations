@@ -6,10 +6,11 @@
  * channel, the tree view, the commands and the repository picker.
  */
 import * as vscode from 'vscode';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Controller, type PatchFileMemory, type RewordFlow } from './core/controller';
 import { createGitExec, createProcessExec, type GitExec } from './core/gitRunner';
-import type { Settings } from './core/config';
+import type { Settings, StorageScope } from './core/config';
 import { HIDDEN_MENU_ITEMS_FULL_KEY, HIDDEN_MENU_ITEMS_SETTING, contextKeysFor, defaultHiddenIds, effectiveHiddenList, parseHiddenItems } from './core/menuVisibility';
 import { GRAPH_MENU_VISIBLE_CONTEXT_KEY, isGraphMenuVisible } from './core/graphMenu';
 import { reportWithoutWaiting } from './core/ui';
@@ -20,7 +21,8 @@ import { GecoHistoryProvider, GecoTreeItem } from './vscode/treeView';
 import { MenuEditorProvider, commandTitlesFromManifest, type MenuEditorNode } from './vscode/menuEditorTree';
 import { DialogDecisionsProvider, type DecisionRowNode } from './vscode/dialogDecisionsTree';
 import { WorkspaceDialogDecisionStore, canonicalRepoKey } from './vscode/dialogDecisionStore';
-import { countDecisionRepositories, dialogDecisionById, isForceDecision, GLOBAL_DECISION_KEY, type DialogDecisionId } from './core/dialogDecisions';
+import { countDecisionRepositories, dialogDecisionById, isForceDecision, DIALOG_DECISIONS_STATE_KEY, GLOBAL_DECISION_KEY, type DialogDecisionId } from './core/dialogDecisions';
+import { formatDialogDecisionDebugReport, type SettingFact } from './core/dialogDecisionDebug';
 import { applyMenuContext } from './vscode/menuContext';
 import { loadGitApi, repositoryPaths, resolveRepoPath, type GitApiLike } from './vscode/repository';
 import { describeInstalledBuild, FsFileStore } from './vscode/graphMenu';
@@ -45,6 +47,15 @@ const LAST_PATCH_FILES_KEY = 'geco.lastPatchFileByRepo';
  * refresh straight back into the extension that wrote them.
  */
 const IGNORED_GIT_FILES = new Set(['index', 'index.lock', 'COMMIT_EDITMSG', 'COMMIT_EDITMSG.lock', 'MERGE_MSG', 'SQUASH_MSG']);
+
+/** True only for an existing directory (a file or a missing path is not a repository). */
+function isDirectory(candidate: string): boolean {
+	try {
+		return fs.statSync(candidate).isDirectory();
+	} catch {
+		return false;
+	}
+}
 
 interface Runtime {
 	settings: Settings;
@@ -343,6 +354,41 @@ export function activate(context: vscode.ExtensionContext): void {
 	};
 	const decisionScopeLabel = (): string =>
 		readSettings().dialogDecisionScope === 'global' ? 'every repository in this workspace' : `this repository (${canonicalRepoKey(activeRepo ?? '')})`;
+	// "Debug Saved Dialog Decisions..." - a pasteable dump of everything that
+	// decides whether a saved "(always)" is in effect: the settings and where
+	// each is set, this window's storage folder and bucket key, the raw
+	// stored JSON and a keep/ignore verdict per entry.
+	const buildDialogDecisionDebugReport = (): string => {
+		const config = vscode.workspace.getConfiguration('geco');
+		const fact = <T>(key: string): SettingFact<T> => {
+			const inspect = config.inspect<T>(key);
+			const where = inspect?.workspaceFolderValue !== undefined
+				? 'workspace folder'
+				: inspect?.workspaceValue !== undefined
+					? 'workspace'
+					: inspect?.globalValue !== undefined
+						? 'user'
+						: 'default';
+			return { value: config.get<T>(key) as T, where };
+		};
+		return formatDialogDecisionDebugReport({
+			generatedAt: new Date().toISOString(),
+			extensionVersion: String(context.extension?.packageJSON?.version ?? '?'),
+			vscodeVersion: vscode.version,
+			platform: `${process.platform} ${process.arch}`,
+			workspaceName: vscode.workspace.name,
+			workspaceFile: vscode.workspace.workspaceFile?.fsPath,
+			workspaceFolders: (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath),
+			storagePath: context.storageUri?.fsPath,
+			rememberDialogDecisions: fact<boolean>('rememberDialogDecisions'),
+			rememberForceDialogDecisions: fact<boolean>('rememberForceDialogDecisions'),
+			dialogDecisionScope: fact<StorageScope>('dialogDecisionScope'),
+			confirmDestructiveOperations: fact<boolean>('confirmDestructiveOperations'),
+			activeRepo,
+			effectiveKey: decisionRepoKeyFor(),
+			raw: context.workspaceState.get(DIALOG_DECISIONS_STATE_KEY),
+		});
+	};
 	const enableDialogDecision = async (id: DialogDecisionId): Promise<boolean> => {
 		const key = decisionRepoKeyFor();
 		if (!key) {
@@ -478,7 +524,12 @@ export function activate(context: vscode.ExtensionContext): void {
 	 * first thing that touches another repository).
 	 */
 	const rememberRepo = (repoPath: string | undefined) => {
-		if (repoPath && repoPath !== activeRepo) {
+		// Only a real directory may become the active repository: a menu that
+		// named a file (the Timeline hands over a file's URI) must not poison
+		// the identity the decision view and the per-repository buckets are
+		// keyed by. Missing paths are skipped too — a repository that moved
+		// keeps its previous identity instead of replacing it with a dead one.
+		if (repoPath && isDirectory(repoPath) && repoPath !== activeRepo) {
 			activeRepo = repoPath;
 			setRepoContext();
 			dialogDecisionsProvider.refresh();
@@ -667,6 +718,28 @@ export function activate(context: vscode.ExtensionContext): void {
 			output.appendLine('Saved dialog decisions cleared for every repository in this workspace.');
 			dialogDecisionsProvider.refresh();
 			reportWithoutWaiting(() => vscode.window.showInformationMessage('Git Easy Ops: all saved dialog decisions were cleared.'));
+		}),
+		// "Debug Saved Dialog Decisions..." - builds the pasteable report and
+		// puts it on the clipboard as well as in the Output channel, so it can
+		// be dropped straight into a chat when a saved "(always)" seems to
+		// have no effect. Works with no repository open (it then reports that).
+		vscode.commands.registerCommand('geco.debugDialogDecisions', async () => {
+			try {
+				const report = buildDialogDecisionDebugReport();
+				output.show(true);
+				output.appendLine(report);
+				output.appendLine('');
+				try {
+					await vscode.env.clipboard.writeText(report);
+					reportWithoutWaiting(() => vscode.window.showInformationMessage('Git Easy Ops: the saved-dialog-decisions report was copied to the clipboard (it is also in the Git Easy Ops output channel).'));
+				} catch {
+					reportWithoutWaiting(() => vscode.window.showWarningMessage('Git Easy Ops: the report is in the Git Easy Ops output channel (the clipboard was not available).'));
+				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				output.appendLine(`Could not build the dialog decisions report: ${message}`);
+				reportWithoutWaiting(() => vscode.window.showErrorMessage(`Git Easy Ops: could not build the report: ${message}`));
+			}
 		}),
 		vscode.commands.registerCommand('geco.menuCopyItemName', async (node?: MenuEditorNode) => {
 			if (node?.nodeKind !== 'row') return;

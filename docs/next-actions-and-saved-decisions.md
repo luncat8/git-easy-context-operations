@@ -182,6 +182,25 @@ only ever meet these rows.
   logged and reported, nothing is pretended saved. Missing repository
   identity → ask. The management view repaints after every write/reset.
 
+## Checking what is saved
+
+**Git Easy Ops: Debug Saved Dialog Decisions** (Command Palette) prints the
+complete state as one pasteable block - Output channel *and* clipboard:
+
+- the workspace's storage folder (compare it between windows: same path =
+  same decisions, different path = different decisions) and the window
+  semantics - decisions never cross workspaces, and two windows on the same
+  workspace only converge after a reload;
+- each decision setting with its effective value and where it is set
+  (user / workspace / default);
+- the bucket key dialogs read right now (`__geco_global__` or the canonical
+  repository path);
+- the raw `geco.dialogDecisions.v1` JSON verbatim;
+- a keep/ignore verdict for every stored entry, with the reason (unknown
+  id, stale `policyVersion`, junk shape, broken format version); and
+- the management-view rows for the effective bucket, including
+  `Saved — inactive` while the master switch is off.
+
 ## Where it lives
 
 | Piece | File |
@@ -192,6 +211,7 @@ only ever meet these rows.
 | Scope settings | `dialogDecisionScope`, `lastPatchFileScope` in `src/core/config.ts` + `package.json` (both default `global`) |
 | Workspace-state store, canonical repo key (scope-aware) | `src/vscode/dialogDecisionStore.ts` (`decisionRepoKey` in `src/core/dialogDecisions.ts`) |
 | Management view | `src/vscode/dialogDecisionsTree.ts`, wired in `src/extension.ts` |
+| Debug report (pasteable state dump) | `formatDialogDecisionDebugReport` in `src/core/dialogDecisionDebug.ts`, wired as `geco.debugDialogDecisions` in `src/extension.ts` |
 | Tests | `src/test/core/dialogDecisions.test.ts` (+ manifest/config suites) |
 
 ## Acceptance tests (all covered)

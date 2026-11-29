@@ -12,19 +12,23 @@ import { DEFAULT_SETTINGS, type Settings } from '../../core/config';
 import { Controller } from '../../core/controller';
 import {
 	DIALOG_DECISIONS,
+	GLOBAL_DECISION_KEY,
 	InMemoryDialogDecisionStore,
 	countDecisionRepositories,
 	dialogDecisionById,
 	dialogDecisionRows,
+	explainStoredDecisions,
 	isEligibleDecision,
 	normalizeRepoKey,
 	parseDialogDecisions,
 	savedDecision,
 	savedDecisionIds,
 	serializeDialogDecisions,
+	storedDecisionVerdict,
 	withSavedDecision,
 	withoutSavedDecision,
 	type DialogDecisionMemory,
+	type DialogDecisionId,
 } from '../../core/dialogDecisions';
 import { createLinearRepo } from '../helpers/tempRepo';
 import { FakeUI } from '../helpers/fakeUi';
@@ -377,6 +381,78 @@ describe('dialog decisions - controller flows', () => {
 			assert.notEqual((await repo.message('main')).trim(), 'to be undone', 'the confirmed Undo ran');
 		} finally {
 			repo.cleanup();
+		}
+	});
+});
+
+describe('dialog decisions - stored verdicts and explanations', () => {
+	it('keeps a current eligible entry and says why', () => {
+		const verdict = storedDecisionVerdict(dialogDecisionById('reword.rename'), { answer: 'yes', policyVersion: 1 });
+		assert.equal(verdict.kept, true);
+		assert.match(verdict.detail, /answer=yes, policyVersion=1/);
+	});
+
+	it('rejects unknown ids, ineligible questions, junk, wrong answers and stale policies', () => {
+		assert.match(storedDecisionVerdict(undefined, { answer: 'yes', policyVersion: 1 }).detail, /unknown dialog id/);
+		assert.equal(storedDecisionVerdict(undefined, { answer: 'yes', policyVersion: 1 }).kept, false);
+
+		const ineligible = storedDecisionVerdict(dialogDecisionById('undo.confirm'), { answer: 'yes', policyVersion: 1 });
+		assert.equal(ineligible.kept, false);
+		assert.match(ineligible.detail, /never saved/);
+
+		assert.match(storedDecisionVerdict(dialogDecisionById('reword.rename'), null).detail, /malformed/);
+		assert.match(storedDecisionVerdict(dialogDecisionById('reword.rename'), 'yes').detail, /malformed/);
+		assert.match(storedDecisionVerdict(dialogDecisionById('reword.rename'), { answer: 'no', policyVersion: 1 }).detail, /not "yes"/);
+
+		// fastForward.move is policyVersion 2: an answer saved before 0.4.35
+		// reads as unset and says so instead of silently vanishing.
+		const stale = storedDecisionVerdict(dialogDecisionById('fastForward.move'), { answer: 'yes', policyVersion: 1 });
+		assert.equal(stale.kept, false);
+		assert.match(stale.detail, /policyVersion 1 but the current one is 2/);
+	});
+
+	it('explains a raw value that holds nothing usable', () => {
+		assert.match(explainStoredDecisions(undefined).problem ?? '', /nothing stored/);
+		assert.match(explainStoredDecisions(null).problem ?? '', /nothing stored/);
+		assert.match(explainStoredDecisions('junk').problem ?? '', /not an object/);
+		assert.match(explainStoredDecisions([1]).problem ?? '', /array/);
+		assert.match(explainStoredDecisions({ version: 9, byRepo: {} }).problem ?? '', /version is 9/);
+		assert.match(explainStoredDecisions({ version: 1 }).problem ?? '', /byRepo/);
+		assert.match(explainStoredDecisions({ version: 1, byRepo: 'junk' }).problem ?? '', /byRepo/);
+	});
+
+	it('lists every entry of every bucket with its verdict, agreeing with the parser', () => {
+		const raw = {
+			version: 1,
+			byRepo: {
+				[GLOBAL_DECISION_KEY]: {
+					'reword.rename': { answer: 'yes', policyVersion: 1 },
+					'fastForward.move': { answer: 'yes', policyVersion: 1 },
+					'undo.confirm': { answer: 'yes', policyVersion: 1 },
+					'totally.unknown': { answer: 'yes', policyVersion: 1 },
+				},
+				'/broken': 'junk',
+			},
+		};
+		const report = explainStoredDecisions(raw);
+		assert.equal(report.problem, undefined);
+		const verdicts = new Map(report.entries.map((entry) => [entry.id, entry]));
+		assert.equal(verdicts.get('reword.rename')?.kept, true);
+		assert.equal(verdicts.get('fastForward.move')?.kept, false);
+		assert.match(verdicts.get('fastForward.move')?.detail ?? '', /current one is 2/);
+		assert.equal(verdicts.get('undo.confirm')?.kept, false);
+		assert.equal(verdicts.get('totally.unknown')?.kept, false);
+		assert.equal(verdicts.get('(bucket)')?.kept, false);
+
+		// The verdicts must agree with what the parser actually keeps.
+		const parsed = parseDialogDecisions(raw);
+		for (const entry of report.entries) {
+			if (entry.id === '(bucket)') {
+				assert.equal(parsed[normalizeRepoKey(entry.repoKey)], undefined, 'a broken bucket is dropped');
+				continue;
+			}
+			const kept = Boolean(parsed[normalizeRepoKey(entry.repoKey)]?.[entry.id as DialogDecisionId]);
+			assert.equal(entry.kept, kept, `${entry.repoKey}/${entry.id}`);
 		}
 	});
 });

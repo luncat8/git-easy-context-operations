@@ -1,3 +1,5 @@
+import * as path from 'node:path';
+
 /**
  * Turns whatever a menu handed us into a commit reference and a repository path.
  *
@@ -227,4 +229,38 @@ export interface GecoTreeNode {
 
 export function isGecoTreeNode(value: unknown): value is GecoTreeNode {
 	return !!value && typeof value === 'object' && 'gecoKind' in (value as Record<string, unknown>);
+}
+
+/** `child` is the same path as `parent` or lives inside it. */
+export function isInside(parent: string, child: string): boolean {
+	const relative = path.relative(parent, child);
+	return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+/**
+ * Resolve the path a menu argument (or a tree hint) named against the
+ * repositories VS Code currently has open:
+ *
+ *   - an exact known repository wins (a nested root the menu named itself);
+ *   - a file or folder *inside* a known repository resolves to that
+ *     repository's root — git refuses a file as its working directory, and a
+ *     saved "(always)" decision is keyed by the root's canonical path, so a
+ *     file path would write the answer into a bucket the dialogs never read;
+ *   - anything else is trusted as the menu said (it may name a repository the
+ *     git extension has not opened yet).
+ */
+export function resolveMenuRepoPath(fromArgs: string, known: readonly string[]): string {
+	const normalized = path.resolve(fromArgs);
+	const exact = known.find((repo) => path.resolve(repo) === normalized);
+	if (exact) {
+		return exact;
+	}
+	const containing = known
+		.filter((repo) => isInside(repo, normalized))
+		// Deepest first: with nested repositories the inner one owns the file.
+		.sort((left, right) => right.length - left.length)[0];
+	if (containing) {
+		return containing;
+	}
+	return normalized;
 }

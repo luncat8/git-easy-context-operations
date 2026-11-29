@@ -48,6 +48,7 @@ const EXPECTED_COMMANDS = [
 	'geco.enableGraphMenu',
 	'geco.customizeMenus',
 	'geco.manageDialogDecisions',
+	'geco.debugDialogDecisions',
 	'geco.dialogDecisionsClearAll',
 	'geco.dialogDecisionToggle',
 	'geco.dialogDecisionReset',

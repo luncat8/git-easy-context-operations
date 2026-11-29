@@ -221,6 +221,45 @@ export function normalizeRepoKey(repoPath: string, options: { caseInsensitive?: 
 	return options.caseInsensitive ? key.toLowerCase() : key;
 }
 
+export interface StoredDecisionVerdict {
+	/** Whether {@link parseDialogDecisions} keeps this entry. */
+	kept: boolean;
+	/** Why, in the words the debug report prints. */
+	detail: string;
+}
+
+/**
+ * The parser's rule for one stored entry, as a verdict with a reason.
+ * `parseDialogDecisions` applies exactly these conditions, so the debug
+ * report ("Git Easy Ops: Debug Saved Dialog Decisions...") can never
+ * disagree with what the dialogs actually read.
+ */
+export function storedDecisionVerdict(def: DialogDecisionDef | undefined, value: unknown): StoredDecisionVerdict {
+	if (!def) {
+		return { kept: false, detail: 'unknown dialog id — never read' };
+	}
+	if (def.kind !== 'eligible') {
+		return {
+			kept: false,
+			detail: `the "${def.action}" question is never saved (${def.kind === 'ineligible' ? 'it must stay interactive' : 'it is not a confirmation'})`,
+		};
+	}
+	if (!value || typeof value !== 'object') {
+		return { kept: false, detail: 'malformed entry (not an object)' };
+	}
+	const stored = value as Record<string, unknown>;
+	if (stored.answer !== 'yes') {
+		return { kept: false, detail: `stored answer ${JSON.stringify(stored.answer)} is not "yes"` };
+	}
+	if (stored.policyVersion !== def.policyVersion) {
+		return {
+			kept: false,
+			detail: `stored policyVersion ${JSON.stringify(stored.policyVersion)} but the current one is ${def.policyVersion} — the question changed since; confirming once re-enables it`,
+		};
+	}
+	return { kept: true, detail: `answer=yes, policyVersion=${def.policyVersion}` };
+}
+
 /**
  * Tolerant reader for the stored decisions: accepts anything, keeps only
  * known eligible ids with the saved answer `yes` and a current policy
@@ -247,11 +286,7 @@ export function parseDialogDecisions(raw: unknown): ParsedDialogDecisions {
 		const kept: Partial<Record<DialogDecisionId, StoredDialogDecision>> = {};
 		for (const [id, value] of Object.entries(entries as Record<string, unknown>)) {
 			const def = dialogDecisionById(id);
-			if (!def || def.kind !== 'eligible' || !value || typeof value !== 'object') {
-				continue;
-			}
-			const stored = value as Record<string, unknown>;
-			if (stored.answer === 'yes' && stored.policyVersion === def.policyVersion) {
+			if (def && storedDecisionVerdict(def, value).kept) {
 				kept[def.id] = { answer: 'yes', policyVersion: def.policyVersion };
 			}
 		}
@@ -260,6 +295,63 @@ export function parseDialogDecisions(raw: unknown): ParsedDialogDecisions {
 		}
 	}
 	return byRepo;
+}
+
+export interface StoredDecisionExplanation {
+	/** Bucket key exactly as stored (before normalisation). */
+	repoKey: string;
+	/** Prompt id, or `(bucket)` when the whole bucket value is broken. */
+	id: string;
+	kept: boolean;
+	detail: string;
+}
+
+export interface StoredDecisionsReport {
+	/** Set when nothing usable is stored under the key at all. */
+	problem?: string;
+	entries: StoredDecisionExplanation[];
+}
+
+/**
+ * Walks the raw stored value like {@link parseDialogDecisions} but keeps a
+ * verdict for *every* entry — including the ones the parser drops — so the
+ * debug report can say why a saved "(always)" is (or is not) in effect:
+ * unknown ids, stale `policyVersion`s, junk shapes and a wrong top-level
+ * format version all become visible instead of silently reading as unset.
+ */
+export function explainStoredDecisions(raw: unknown): StoredDecisionsReport {
+	if (raw === undefined || raw === null) {
+		return { problem: 'nothing stored yet under this key', entries: [] };
+	}
+	if (typeof raw !== 'object' || Array.isArray(raw)) {
+		return {
+			problem: `stored value is ${Array.isArray(raw) ? 'an array' : `a ${typeof raw}`}, not an object — every decision reads as unset`,
+			entries: [],
+		};
+	}
+	const record = raw as Record<string, unknown>;
+	if (record.version !== DIALOG_DECISIONS_FORMAT_VERSION) {
+		return {
+			problem: `stored format version is ${JSON.stringify(record.version)}, expected ${DIALOG_DECISIONS_FORMAT_VERSION} — every decision reads as unset`,
+			entries: [],
+		};
+	}
+	const storedByRepo = record.byRepo;
+	if (!storedByRepo || typeof storedByRepo !== 'object' || Array.isArray(storedByRepo)) {
+		return { problem: 'the stored object has no usable "byRepo" map — every decision reads as unset', entries: [] };
+	}
+	const entries: StoredDecisionExplanation[] = [];
+	for (const [repoKey, bucket] of Object.entries(storedByRepo as Record<string, unknown>)) {
+		if (!repoKey || !bucket || typeof bucket !== 'object' || Array.isArray(bucket)) {
+			entries.push({ repoKey: repoKey || '(empty key)', id: '(bucket)', kept: false, detail: 'bucket value is not an object' });
+			continue;
+		}
+		for (const [id, value] of Object.entries(bucket as Record<string, unknown>)) {
+			const verdict = storedDecisionVerdict(dialogDecisionById(id), value);
+			entries.push({ repoKey, id, kept: verdict.kept, detail: verdict.detail });
+		}
+	}
+	return { entries };
 }
 
 /** The raw (storable) shape for a parsed decision map. */
