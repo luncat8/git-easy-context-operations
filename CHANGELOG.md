@@ -4,6 +4,15 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- Reordering now moves local lightweight and annotated tags with their rewritten
+  commits. Undo restores the branch and tags together, including annotated tag
+  objects. Signed tags block the reorder rather than losing their signatures;
+  existing remote tags must be updated separately.
+
 ## 0.4.40
 
 ### Changed

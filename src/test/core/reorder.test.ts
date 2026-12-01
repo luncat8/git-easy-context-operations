@@ -216,12 +216,91 @@ describe('reorderCommits', () => {
 		assert.deepEqual(journal[0]!.undo, {
 			type: 'refs',
 			refs: [{ ref: 'refs/heads/main', restoreTo: shas.v04, expected: result.newTip }],
+			atomicRefs: true,
 			deleteRefs: [result.backupRef],
 		});
 
 		await repo.ctx.safety.undo(journal[0]!);
 		assert.equal(await repo.branchSha('main'), shas.v04);
 		assert.deepEqual((await repo.log('main')).map((line) => line.subject), ['v0.4', 'v0.3', 'v0.2', 'v0.1']);
+	});
+
+	test('moves lightweight and annotated tags with every rewritten commit and restores them on undo', async () => {
+		await repo.gitOk(['tag', 'moved', shas.v03!]);
+		await repo.gitOk(['tag', 'crossed', shas.v02!]);
+		await repo.gitOk(['tag', '-a', 'tip', '-m', 'release message\n\nwith body', shas.v04!]);
+		await repo.gitOk(['tag', '-a', 'nested', '-m', 'outer message', 'tip']);
+		await repo.gitOk(['tag', 'untouched', shas.v01!]);
+		const originalTipTag = await repo.gitOk(['rev-parse', 'refs/tags/tip']);
+		const originalNestedTag = await repo.gitOk(['rev-parse', 'refs/tags/nested']);
+		const rawTag = await repo.api.raw(['cat-file', 'tag', originalTipTag]);
+		const plan = await planMove(repo.api, 'main', shas.v03!);
+		const result = await reorderCommits(repo.ctx, { plan, shift: -1 });
+		const mapped = new Map(result.rewritten.map((item) => [item.from, item.to]));
+		assert.equal(await repo.sha('moved^{}'), mapped.get(shas.v03!));
+		assert.equal(await repo.sha('crossed^{}'), mapped.get(shas.v02!));
+		assert.equal(await repo.sha('tip^{}'), mapped.get(shas.v04!));
+		assert.equal(await repo.sha('nested^{}'), mapped.get(shas.v04!));
+		assert.equal(await repo.sha('untouched'), shas.v01);
+		const newTag = await repo.gitOk(['rev-parse', 'refs/tags/tip']);
+		assert.notEqual(newTag, originalTipTag);
+		assert.equal((await repo.api.raw(['cat-file', 'tag', newTag])).replace(/^object [0-9a-f]+\n/, ''), rawTag.replace(/^object [0-9a-f]+\n/, ''));
+		assert.ok(!result.otherRefsOnOldHistory.some((ref) => ref.startsWith('tag:')), 'moved tags are not reported as leftovers');
+		await repo.gitOk(['reflog', 'expire', '--expire=now', '--all']);
+		await repo.gitOk(['gc', '--prune=now']);
+		await repo.ctx.safety.undo(result.journal);
+		assert.equal(await repo.sha('moved'), shas.v03);
+		assert.equal(await repo.sha('crossed'), shas.v02);
+		assert.equal(await repo.gitOk(['rev-parse', 'refs/tags/tip']), originalTipTag);
+		assert.equal(await repo.gitOk(['rev-parse', 'refs/tags/nested']), originalNestedTag);
+		assert.equal(await repo.branchSha('main'), shas.v04);
+	});
+
+	test('undo fails atomically if a moved tag was changed afterwards', async () => {
+		await repo.gitOk(['tag', 'release', shas.v03!]);
+		const result = await reorderCommits(repo.ctx, { plan: await planMove(repo.api, 'main', shas.v03!), shift: -1 });
+		await repo.gitOk(['tag', '-f', 'release', shas.v01!]);
+		await assert.rejects(() => repo.ctx.safety.undo(result.journal), /update-ref failed/);
+		assert.equal(await repo.branchSha('main'), result.newTip);
+		assert.equal(await repo.sha('release'), shas.v01);
+		assert.equal((await repo.ctx.safety.readJournal()).length, 1);
+		assert.equal(await repo.hasRef(result.backupRef!), true);
+	});
+
+	test('a concurrent tag change aborts the branch and tag transaction', async () => {
+		await repo.gitOk(['tag', 'release', shas.v03!]);
+		const updateRefs = repo.api.updateRefs.bind(repo.api);
+		repo.api.updateRefs = async (updates, message) => {
+			await repo.gitOk(['tag', '-f', 'release', shas.v01!]);
+			return updateRefs(updates, message);
+		};
+		const plan = await planMove(repo.api, 'main', shas.v03!);
+		await assert.rejects(() => reorderCommits(repo.ctx, { plan, shift: -1 }), /update-ref failed/);
+		assert.equal(await repo.branchSha('main'), shas.v04);
+		assert.equal(await repo.sha('release'), shas.v01);
+		assert.equal((await repo.ctx.safety.readJournal()).length, 0);
+		assert.deepEqual(await repo.api.refsUnder(repo.ctx.settings.backupRefPrefix), []);
+	});
+
+	test('rolls back branch and tags if writing the undo journal fails', async () => {
+		await repo.gitOk(['tag', 'release', shas.v03!]);
+		repo.ctx.safety.record = async () => { throw new Error('journal unavailable'); };
+		const plan = await planMove(repo.api, 'main', shas.v03!);
+		await assert.rejects(() => reorderCommits(repo.ctx, { plan, shift: -1 }), /journal unavailable/);
+		assert.equal(await repo.branchSha('main'), shas.v04);
+		assert.equal(await repo.sha('release'), shas.v03);
+		assert.deepEqual(await repo.api.refsUnder(repo.ctx.settings.backupRefPrefix), []);
+	});
+
+	test('refuses to invalidate a signed annotated tag', async () => {
+		const tag = `object ${shas.v03}\ntype commit\ntag signed\ntagger Test <test@example.com> 1700000000 +0000\n\nrelease\n-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n`;
+		const object = await repo.gitOk(['hash-object', '-t', 'tag', '-w', '--stdin'], { input: tag });
+		await repo.gitOk(['update-ref', 'refs/tags/signed', object]);
+		const error = await expectCode(async () => reorderCommits(repo.ctx, { plan: await planMove(repo.api, 'main', shas.v03!), shift: -1 }), 'rejected');
+		assert.match(error.message, /signed/);
+		assert.equal(await repo.branchSha('main'), shas.v04);
+		assert.equal(await repo.gitOk(['rev-parse', 'refs/tags/signed']), object);
+		assert.equal((await repo.ctx.safety.readJournal()).length, 0);
 	});
 
 	test('a shift past the end of the list is refused by the operation itself', async () => {

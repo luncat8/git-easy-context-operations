@@ -524,6 +524,13 @@ export class Git {
 		await this.ok(args);
 	}
 
+	/** Compare-and-swap a set of refs in one Git transaction. */
+	async updateRefs(updates: readonly { ref: string; value: string; oldValue: string }[], message: string): Promise<void> {
+		if (updates.length === 0) { return; }
+		const input = updates.map(({ ref, value, oldValue }) => `update ${ref}\0${value}\0${oldValue}\0`).join('');
+		await this.ok(['update-ref', '-m', message, '--stdin', '-z'], { input });
+	}
+
 	async deleteRef(ref: string, options?: { oldValue?: string; message?: string }): Promise<void> {
 		const args = ['update-ref'];
 		if (options?.message) {

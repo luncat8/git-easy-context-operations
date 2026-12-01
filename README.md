@@ -25,7 +25,11 @@ and VSCodium, no proposed API needed for the default install.
 - **Reorder a commit in the list** - move one commit up or down the first-parent
   line (the default `-1` swaps it with the previous one); when files changed in
   between, the flow offers only the farthest safe shift next to *Cancel* -
-  never an automatic move across a conflict.
+  never an automatic move across a conflict. Local tags on rewritten commits move
+  with them, and Undo restores both tags and branch. Annotated tags retain their
+  metadata; signed tags block the reorder because they cannot retain a valid
+  signature. Remove or replace them first, then re-sign. Remote tags are not
+  updated automatically.
 - **Change commit message** - rename, append, or search and replace in *any* commit's
   message, not just the last one.
 - **Open a changed file for edit** - the changed-file rows of the built-in Source

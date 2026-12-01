@@ -52,6 +52,8 @@ export type UndoSpec =
 	| {
 		type: 'refs';
 		refs: RefRestore[];
+		/** Restore these plain refs together, or none if any expected value changed. */
+		atomicRefs?: boolean;
 		/** Refs to delete after restoring (recovery points we created). */
 		deleteRefs?: string[];
 		/** Branches to delete after restoring (backup branches we created). */
@@ -229,8 +231,14 @@ export class SafetyNet {
 				}
 				// Refs before `checkoutRef`: the checkout may point at a branch this
 				// very entry has to recreate (renaming a branch back, for example).
+				if (entry.undo.atomicRefs) {
+					if (entry.undo.refs.some((ref) => !ref.expected || ref.resetHard || ref.upstream)) {
+						throw new GecoError('rejected', 'Cannot atomically restore refs without expected values or with worktree changes.');
+					}
+					await this.git.updateRefs(entry.undo.refs.map((ref) => ({ ref: ref.ref, value: ref.restoreTo, oldValue: ref.expected! })), 'geco undo');
+				}
 				for (const restore of entry.undo.refs) {
-					await this.restoreRef(restore);
+					if (!entry.undo.atomicRefs) { await this.restoreRef(restore); }
 					restored.push(`${restore.ref} -> ${shorten(restore.restoreTo)}`);
 					if (restore.upstream) {
 						messages.push(`Tracking ${restore.upstream} restored for ${restore.ref}`);

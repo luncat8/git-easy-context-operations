@@ -22,8 +22,8 @@
  *      be reachable from the new tip (a merge could keep it), and the tip's
  *      tree must be byte-identical to the old one - a reorder changes order,
  *      never content;
- *   4. `git update-ref <ref> <new> <old>` moves the branch atomically, so a
- *      branch that moved in the meantime fails instead of being clobbered.
+ *   4. the branch and local tags on rebuilt commits move together in a Git
+ *      ref transaction, guarded against concurrent changes.
  *
  * The conflict rule is deliberately file-level and checked *before* anything
  * is written: the moved commit may not share a single changed path with any
@@ -35,6 +35,7 @@
  * "Git Easy Ops: Undo Last Operation".
  */
 import * as fsp from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import type { RepoContext } from './context';
 import { GecoError } from './errors';
 import { tempIndexPath, type Git, type UpstreamInfo } from './git';
@@ -257,6 +258,8 @@ export interface ReorderResult {
 	/** Local branches / tags that still point at the old (moved-around) commits. */
 	otherRefsOnOldHistory: string[];
 	signatureDropped: boolean;
+	/** Local tags moved; remote tags are not changed by the reorder. */
+	movedTags: string[];
 	journal: JournalEntry;
 }
 
@@ -358,6 +361,53 @@ async function resolveStages(git: Git, indexFile: string): Promise<void> {
 	}
 }
 
+/** Recreate annotated tag objects without changing their tagger, message, or nesting. */
+async function movedTags(git: Git, commits: ReadonlyMap<string, string>): Promise<{ ref: string; oldValue: string; value: string }[]> {
+	const listed = await git.run(['for-each-ref', '--format=%(refname)%00%(objectname)', 'refs/tags/']);
+	if (listed.exitCode !== 0 || listed.timedOut || listed.truncated || listed.stdout.includes('\ufffd')) {
+		throw new GecoError('rejected', 'Could not safely list local tags; nothing was rewritten.');
+	}
+	const cache = new Map<string, string>();
+	const remap = async (sha: string): Promise<string> => {
+		const commit = commits.get(sha);
+		if (commit) { return commit; }
+		const cached = cache.get(sha);
+		if (cached) { return cached; }
+		if (await git.ok(['cat-file', '-t', sha]) !== 'tag') { return sha; }
+		const rawResult = await git.run(['cat-file', 'tag', sha]);
+		if (rawResult.exitCode !== 0 || rawResult.timedOut || rawResult.truncated || rawResult.stdout.includes('\ufffd')) {
+			throw new GecoError('rejected', 'Could not safely read an annotated tag; nothing was rewritten.');
+		}
+		const raw = rawResult.stdout;
+		const match = /^object ([0-9a-f]+)\n/.exec(raw);
+		if (!match) { throw new GecoError('rejected', 'Could not parse an annotated tag; nothing was rewritten.'); }
+		const target = await remap(match[1]!);
+		if (target === match[1]) { cache.set(sha, sha); return sha; }
+		// A signature covers the tag object, including its target. Never leave an
+		// apparently signed tag with an invalid signature or silently discard it.
+		if (/^-----BEGIN (?:PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----$/m.test(raw)) {
+			throw new GecoError('rejected', 'A tag on a rewritten commit is signed and cannot be moved without invalidating its signature.', 'Remove or replace the signed tag before reordering, then sign it again.');
+		}
+		const replacement = `object ${target}\n` + raw.slice(match[0].length);
+		const newSha = await git.ok(['hash-object', '-t', 'tag', '-w', '--stdin'], { input: replacement });
+		cache.set(sha, newSha);
+		return newSha;
+	};
+	const updates: { ref: string; oldValue: string; value: string }[] = [];
+	for (const line of listed.stdout.split('\n').filter(Boolean)) {
+		const [ref, oldValue] = line.split('\0');
+		if (!ref || !oldValue) { throw new GecoError('rejected', 'Could not read local tags; nothing was rewritten.'); }
+		// Do not inspect or rewrite tags outside the affected commit set.
+		const peel = await git.run(['rev-parse', '--verify', `${oldValue}^{commit}`]);
+		if (peel.timedOut || peel.truncated) { throw new GecoError('rejected', 'Could not safely inspect local tags; nothing was rewritten.'); }
+		const peeled = peel.exitCode === 0 ? peel.stdout.trim() : undefined;
+		if (!peeled || !commits.has(peeled) || commits.get(peeled) === peeled) { continue; }
+		const value = await remap(oldValue);
+		if (value !== oldValue) { updates.push({ ref, oldValue, value }); }
+	}
+	return updates;
+}
+
 /** Move `plan.target` by `shift` positions and journal the rewrite. */
 export async function reorderCommits(ctx: RepoContext, options: ReorderOptions): Promise<ReorderResult> {
 	const { git, safety, settings } = ctx;
@@ -383,6 +433,9 @@ export async function reorderCommits(ctx: RepoContext, options: ReorderOptions):
 	const { newChain } = planRebuild(plan.chain, fromIndex, shift);
 	const backupRef = await safety.hiddenBackupRef(`reorder/${plan.branch}`, plan.branchSha);
 
+	const tagBackupRefs: string[] = [];
+	let refsMoved = false;
+	let updates: { ref: string; value: string; oldValue: string }[] = [];
 	try {
 		const oldParentOf = new Map<string, string | undefined>();
 		plan.chain.forEach((sha, position) => oldParentOf.set(sha, plan.chain[position + 1]));
@@ -455,10 +508,16 @@ export async function reorderCommits(ctx: RepoContext, options: ReorderOptions):
 			throw new GecoError('rejected', 'The reordered history would change the content of the branch tip - nothing was rewritten.', 'This means commits that were not checked against each other overlap. Report it with the Git Easy Ops output log.');
 		}
 
-		await git.updateRef(plan.branchRef, newTip, {
-			oldValue: plan.branchSha,
-			message: `geco reorder ${shorten(plan.target)}`,
-		});
+		const tagUpdates = await movedTags(git, map);
+		// A branch backup protects commits, but not annotated tag objects. Keep
+		// the old objects reachable even if Git runs aggressive garbage collection.
+		const backupGroup = randomUUID();
+		for (const [index, tag] of tagUpdates.entries()) {
+			tagBackupRefs.push(await safety.hiddenBackupRef(`reorder-tags/${backupGroup}/${index}`, tag.oldValue));
+		}
+		updates = [{ ref: plan.branchRef, value: newTip, oldValue: plan.branchSha }, ...tagUpdates];
+		await git.updateRefs(updates, `geco reorder ${shorten(plan.target)}`);
+		refsMoved = true;
 
 		const upstream = await git.upstream(plan.branch);
 		const needsForcePush = !!upstream?.sha && !(await git.isAncestor(upstream.sha, newTip));
@@ -483,8 +542,9 @@ export async function reorderCommits(ctx: RepoContext, options: ReorderOptions):
 			summary: `Moved ${shorten(plan.target)} ${shift > 0 ? `up ${shift}` : `down ${-shift}`} to position ${toIndex + 1} on ${plan.branch}`,
 			undo: {
 				type: 'refs',
-				refs: [{ ref: plan.branchRef, restoreTo: plan.branchSha, expected: newTip }],
-				deleteRefs: backupRef ? [backupRef] : [],
+				refs: updates.map(({ ref, oldValue, value }) => ({ ref, restoreTo: oldValue, expected: value })),
+				atomicRefs: true,
+				deleteRefs: [...(backupRef ? [backupRef] : []), ...tagBackupRefs],
 			},
 		});
 
@@ -508,10 +568,20 @@ export async function reorderCommits(ctx: RepoContext, options: ReorderOptions):
 			upstreamBefore,
 			otherRefsOnOldHistory: [...elsewhere],
 			signatureDropped,
+			movedTags: tagUpdates.map((tag) => tag.ref.slice('refs/tags/'.length)),
 			journal,
 		};
 	} catch (error) {
+		if (refsMoved) {
+			try {
+				await git.updateRefs(updates.map(({ ref, value, oldValue }) => ({ ref, value: oldValue, oldValue: value })), 'geco reorder rollback');
+			} catch {
+				// Keep the recovery point if a concurrent change prevents rollback.
+				throw new GecoError('rejected', 'Reorder could not be journaled or rolled back because refs changed.', `Recovery point: ${backupRef ?? plan.branchSha}. ${String(error)}`);
+			}
+		}
 		await discardRecoveryRef(git, backupRef);
+		for (const ref of tagBackupRefs) { await discardRecoveryRef(git, ref); }
 		throw error;
 	}
 }

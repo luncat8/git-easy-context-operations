@@ -916,6 +916,7 @@ export class Controller {
 			[
 				`Moved ${shorten(result.commit.from)} -> ${shorten(result.commit.to)} on ${result.branch} (position ${result.fromPosition} -> ${result.toPosition}, ${formatShift(result.shift)})`,
 				`  rewritten commits: ${result.rewritten.length}`,
+				result.movedTags.length ? `  moved local tags: ${result.movedTags.join(', ')} (remote tags are not updated)` : '',
 				`  tip: ${shorten(result.oldTip)} -> ${shorten(result.newTip)}`,
 				result.backupRef ? `  recovery point: ${result.backupRef}` : '',
 				result.needsForcePush ? `  a force push to ${result.upstreamRef ?? 'the remote'} is needed` : '',
@@ -935,7 +936,8 @@ export class Controller {
 		actions.push(ACTIONS.undo);
 
 		const message = `Moved ${shorten(result.commit.from)} -> ${shorten(result.commit.to)} on ${result.branch}: "${previewSubject(result.commit.subject)}" is now position ${result.toPosition} (was ${result.fromPosition})`
-			+ (autoPushed ? ` - automatically force-pushed to ${result.upstreamRef} with lease.` : result.needsForcePush ? ` - ${result.upstreamRef ?? 'the remote'} now needs a force push.` : '.');
+			+ (autoPushed ? ` - automatically force-pushed to ${result.upstreamRef} with lease.` : result.needsForcePush ? ` - ${result.upstreamRef ?? 'the remote'} now needs a force push.` : '.')
+			+ (result.movedTags.length ? ' Local tags moved; remote tags are not updated.' : '');
 
 		// Report, not question - and the Force Push button the user just
 		// pressed is the answer to "push anyway?", so the flow does not ask
