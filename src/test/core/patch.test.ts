@@ -498,6 +498,22 @@ describe('findProperBase', () => {
 		assert.ok(found.evaluated.some((e) => e.sha === c2));
 	});
 
+	test('the caller-requested base is probed even under maxCandidates: 1, not dropped for a ranked guess', async () => {
+		const { repo, c1, p1 } = await scenario();
+		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1 });
+
+		// Without a source commit there are no parent/merge-base hints, so the
+		// one candidate the limit keeps would be the target tip - which cannot
+		// take this patch. The requested base used to be appended after the
+		// ranked candidates and sliced away before it was ever probed.
+		const found = await findProperBase(repo.ctx, { patch, targetBranch: 'main', extraCandidates: [c1], maxCandidates: 1 });
+
+		assert.ok(found.best);
+		assert.equal(found.best!.sha, c1, 'the requested base is evaluated, not replaced by the target tip');
+		assert.equal(found.best!.label, `requested "${c1}"`);
+		assert.equal(found.best!.exact, true);
+	});
+
 	test('something that is not a patch is rejected', async () => {
 		const { repo } = await scenario();
 		await expectCode(() => findProperBase(repo.ctx, { patch: 'hello world' }), 'unsupported');
@@ -668,6 +684,33 @@ describe('applyPatch - new branch at the proper base', () => {
 		assert.deepEqual(await repo.statusLines(), [], 'no conflict leftovers in the working tree');
 	});
 
+	test('an explicit base is honoured even when the merge-base guess differs', async () => {
+		const { repo, c1 } = await scenario();
+		const headBefore = await repo.branchSha('main');
+		await repo.checkout('feature');
+		const p2 = await repo.commit('p2 feature change two', { 'f.txt': 'feature two\n' });
+		const { patch } = await materializePatch(repo.ctx, { kind: 'range', from: c1, to: p2 });
+
+		// The pre-image of this range patch is c1's tree, so c1 is where it
+		// belongs - but the parent of the source commit is p1, and that parent
+		// used to win the `maxCandidates: 1` slice while the requested c1 was
+		// appended after it and silently dropped.
+		const result = await applyPatch(repo.ctx, {
+			patch,
+			sourceCommit: p2,
+			base: c1,
+			destination: 'newBranch',
+			branchName: 'review/past',
+			commit: false,
+		});
+
+		assert.equal(result.base.sha, c1, 'the requested base, not the parent of the source commit');
+		assert.equal(result.base.label, `requested "${c1}"`);
+		assert.equal(await repo.branchSha('review/past'), c1, 'the branch is created at the requested base');
+		assert.equal(repo.read('f.txt'), 'feature two\n', 'the range patch applied there');
+		assert.equal(await repo.branchSha('main'), headBefore, 'main itself was not moved');
+	});
+
 	test('a subject ending in a period still yields a valid branch name', async () => {
 		const source = await temp();
 		await source.commit('base', { 'f.txt': 'one\n' });
@@ -808,6 +851,19 @@ describe('applyPatch - current branch', () => {
 			'unsupported',
 		);
 		assert.match(error.userMessage, /proper base/i);
+	});
+
+	test('a requested base that is not HEAD is named as the requested base', async () => {
+		const { repo, c1, p1 } = await scenario();
+		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1, mailbox: false });
+		await repo.checkout('feature');
+
+		const error = await expectCode(
+			() => applyPatch(repo.ctx, { patch, base: c1, destination: 'current', commit: false }),
+			'unsupported',
+		);
+		assert.match(error.userMessage, /requested base/i, 'the caller asked for this base - it is not a discovery');
+		assert.doesNotMatch(error.userMessage.split('\n')[0]!, /proper base/i);
 	});
 
 	test('applyAtHeadWithoutBranch applies on the current branch instead of creating one', async () => {

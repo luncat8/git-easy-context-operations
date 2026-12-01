@@ -11,6 +11,10 @@ import type { CommitInfo, Git } from './git';
  * Write a copy of `sha` with a different message, keeping its tree, its
  * parents (mapped to their rewritten versions when they were rewritten) and its
  * author/committer identity.
+ *
+ * `info` may carry the commit's data that a caller already fetched (a replay
+ * loop that read every descendant up front, in parallel): without it the
+ * commit is read here.
  */
 export async function rewriteCommit(
 	git: Git,
@@ -18,16 +22,17 @@ export async function rewriteCommit(
 	message: string,
 	mapped: Map<string, string>,
 	preserveCommitterDate: boolean,
+	info?: CommitInfo,
 ): Promise<string> {
-	const info: CommitInfo = await git.commitInfo(sha);
+	const commit: CommitInfo = info ?? await git.commitInfo(sha);
 	const committer = preserveCommitterDate
-		? info.committer
-		: { ...info.committer, date: new Date().toISOString() };
+		? commit.committer
+		: { ...commit.committer, date: new Date().toISOString() };
 	return git.commitTree({
-		tree: info.tree,
-		parents: info.parents.map((parent) => mapped.get(parent) ?? parent),
+		tree: commit.tree,
+		parents: commit.parents.map((parent) => mapped.get(parent) ?? parent),
 		message,
-		author: info.author,
+		author: commit.author,
 		committer,
 	});
 }

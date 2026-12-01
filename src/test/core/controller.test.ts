@@ -1026,10 +1026,15 @@ describe('controller - apply patch at the proper base', () => {
 	it('reports conflicted files and rolls the worktree back when the patch does not fit', async () => {
 		const { repo } = await createLinearRepo();
 		try {
-			// f.txt exists with two different contents in history, so a 3-way merge of a
-			// patch built on the older one can start but cannot finish.
+			// The patch's index line references blobs that really exist, so the
+			// 3-way merge can START at every base - and finish nowhere: no tree
+			// in this history has f.txt with the pre-image content ("other").
+			await repo.commit('seed blobs', { 'other.txt': 'other\n', 'conflicting.txt': 'conflicting\n' });
+			const otherBlob = await repo.gitOk(['rev-parse', 'HEAD:other.txt']);
+			const conflictingBlob = await repo.gitOk(['rev-parse', 'HEAD:conflicting.txt']);
+			// f.txt itself gets two different contents afterwards, so neither
+			// matches the pre-image and every 3-way merge ends in conflict.
 			await repo.commit('f one', { 'f.txt': 'one\n' });
-			const oldBlob = await repo.gitOk(['rev-parse', 'HEAD:f.txt']);
 			await repo.commit('f changed on main', { 'f.txt': 'main version\n' });
 
 			const patchText = [
@@ -1044,11 +1049,11 @@ describe('controller - apply patch at the proper base', () => {
 				' 1 file changed, 1 insertion(+), 1 deletion(-)',
 				'',
 				'diff --git a/f.txt b/f.txt',
-				`index ${oldBlob}..1111111 100644`,
+				`index ${otherBlob}..${conflictingBlob} 100644`,
 				'--- a/f.txt',
 				'+++ b/f.txt',
 				'@@ -1 +1 @@',
-				'-one',
+				'-other',
 				'+conflicting',
 				'',
 			].join('\n');

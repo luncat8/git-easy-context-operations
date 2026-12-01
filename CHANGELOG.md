@@ -4,6 +4,37 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
+## 0.4.43
+
+### Fixed
+
+- Applying a patch to an explicitly chosen base no longer silently uses a
+  different commit: the requested base used to be appended *after* the ranked
+  base candidates and dropped by the candidate limit, so the apply ran against
+  (and its error messages blamed) a merge-base guess nobody asked for. The
+  requested base is now probed first and can no longer be trimmed away. When
+  the requested base is not HEAD and the destination is the current checkout,
+  the error names the requested base instead of inventing a "proper base".
+- A failed force push whose output merely mentions `--force-with-lease`
+  (a server-side hook echoing advice, a wrapper's usage text) is no longer
+  reported as "the remote branch changed since your last fetch". Only git's
+  actual lease refusal ("stale info") is treated as one.
+
+### Changed
+
+- Squashing a large selection is much faster. The order of the selected
+  commits is resolved with `git merge-base --independent` (one process per
+  commit) instead of an ancestry test per pair, the selected refs are resolved
+  in parallel, and the descendants replayed after the combined commit are read
+  in one parallel sweep instead of sequentially per commit. Ordering a
+  50-commit selection went from 2 549 git processes (~6 s) to 149 (~0.4 s).
+- Scanning for redundant branches shares one reachability pass for all
+  candidate tips (ref tips once, the `--parents` graph once) instead of one
+  `for-each-ref --contains` process per branch, and the per-branch
+  "is this on the line of history" test is one `rev-list` pass. The scan
+  results are unchanged; repositories with many candidates just stop spawning
+  a process per branch.
+
 ## 0.4.42
 
 ### Fixed

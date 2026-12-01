@@ -154,7 +154,12 @@ export async function forcePush(ctx: RepoContext, options: ForcePushOptions = {}
 
 	const result = await git.push(args);
 	const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
-	const leaseRefused = result.exitCode !== 0 && /stale info|--force-with-lease|denied \(non-fast-forward\)/i.test(output);
+	// A refused lease is the one failure that says so: git words it "(stale
+	// info)". The mere mention of the flag elsewhere (a server-side hook that
+	// echoes advice, a wrapper script's usage text) says nothing about the
+	// lease and used to mislabel any such failure as "the remote branch
+	// changed since your last fetch".
+	const leaseRefused = result.exitCode !== 0 && /stale info|denied \(non-fast-forward\)/i.test(output);
 
 	if (result.exitCode !== 0) {
 		throw new GecoError(

@@ -142,6 +142,30 @@ describe('redundant branches - what counts as redundant', () => {
 		}
 	});
 
+	it('ancestorOf skips branches on other lines of history entirely', async () => {
+		const { repo, shas } = await repoWithLeftovers();
+		try {
+			// `feature` branched off v03 and got its own commit: outside the line
+			// of history that ends at v02, so it is neither redundant nor kept.
+			const scan = await findRedundantBranches(repo.ctx, { ancestorOf: shas.v02 });
+
+			assert.deepEqual(scan.redundant.map((b) => b.name), ['old']);
+			assert.equal(scan.kept.find((b) => b.name === 'feature'), undefined, 'a branch on another line is not part of this cleanup');
+			assert.equal(scan.branchCount, 3, 'the count still reports every branch that was looked at');
+
+			// Over the line that ends at the feature tip the roles flip: `old`
+			// (v02) is still on that line and redundant, `feature` itself is on
+			// it and kept - while main (v04) is on yet another line.
+			const onFeatureLine = await findRedundantBranches(repo.ctx, { ancestorOf: shas.feature! });
+			assert.deepEqual(onFeatureLine.redundant.map((b) => b.name), ['old']);
+			const featureKept = onFeatureLine.kept.find((b) => b.name === 'feature');
+			assert.ok(featureKept, 'feature is on its own line of history');
+			assert.equal(featureKept!.uniqueCommits, 1);
+		} finally {
+			repo.cleanup();
+		}
+	});
+
 	it('names only refs that survive the batch as the reason', async () => {
 		const { repo, shas } = await createLinearRepo();
 		try {

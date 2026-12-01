@@ -1,5 +1,7 @@
 import { test, describe, afterEach } from 'node:test';
 import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { forcePush } from '../../core/forcePush';
 import { rewordCommitMessage } from '../../core/reword';
 import { fastForwardBranch } from '../../core/fastForward';
@@ -65,8 +67,26 @@ describe('forcePush - lease mode (the default)', () => {
 		const error = await expectCode(() => forcePush(repo.ctx), 'rejected');
 
 		assert.match(error.userMessage, /refused/i);
-		assert.match(error.userMessage, /stale info|--force-with-lease/i);
+		assert.match(error.userMessage, /stale info/i);
 		assert.equal(await repo.remoteBranchSha(remoteDir, 'main'), remoteBefore, 'the colleague\'s work survived');
+	});
+
+	test('a hook rejection that merely mentions the flag is not a lease refusal', async () => {
+		const { repo } = await withRemote();
+		await rewordCommitMessage(repo.ctx, { commit: 'HEAD', message: 'v0.4 rewritten', createBackup: false });
+		// A server-side hook whose advice mentions the flag: its rejection has
+		// nothing to do with the lease, and the error must not claim the
+		// remote branch changed since our last fetch.
+		fs.writeFileSync(
+			path.join(remoteDir, 'hooks', 'pre-receive'),
+			'#!/bin/sh\necho "hint: consider git push --force-with-lease" >&2\nexit 1\n',
+			{ mode: 0o755 },
+		);
+
+		const error = await expectCode(() => forcePush(repo.ctx), 'git-failed');
+
+		assert.doesNotMatch(error.userMessage, /changed since your last fetch/);
+		assert.match(error.userMessage, /failed/i);
 	});
 
 	test('after a fetch the lease is up to date and the push succeeds', async () => {

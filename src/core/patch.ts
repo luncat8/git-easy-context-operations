@@ -504,6 +504,24 @@ async function collectCandidates(ctx: RepoContext, options: FindBaseOptions): Pr
 		out.push({ sha, label, ref });
 	};
 
+	// A requested base is not a heuristic: the caller named it, so it is
+	// collected first and exempt from the candidate limit. Appending it after
+	// the ranked candidates made applyPatch's `maxCandidates: 1` slice keep
+	// the merge-base guess and silently drop the base the caller asked for -
+	// the apply ran against (and error messages blamed) a commit nobody
+	// requested, while the caller's own base was never even probed. Marking
+	// the shas as seen here also keeps a heuristic from ranking the same
+	// commit again under a discovered label, so the evaluation and any
+	// message name it as what it is: the requested base.
+	const extras: BaseCandidate[] = [];
+	for (const extra of options.extraCandidates ?? []) {
+		const sha = await git.revParse(extra);
+		if (sha && !seen.has(sha)) {
+			seen.add(sha);
+			extras.push({ sha, label: `requested "${extra}"`, ref: extra });
+		}
+	}
+
 	const targetBranch = options.targetBranch ?? (await git.headBranch());
 	const targetSha = targetBranch ? await git.revParse(`refs/heads/${targetBranch}`) : undefined;
 
@@ -541,11 +559,7 @@ async function collectCandidates(ctx: RepoContext, options: FindBaseOptions): Pr
 		add(branch.sha, `tip of ${branch.name}`, branch.name);
 	}
 
-	for (const extra of options.extraCandidates ?? []) {
-		add(await git.revParse(extra), `requested "${extra}"`, extra);
-	}
-
-	return out.slice(0, limit);
+	return [...extras, ...out.slice(0, Math.max(0, limit - extras.length))];
 }
 
 async function evaluateCandidate(ctx: RepoContext, parsed: ParsedPatch, candidate: BaseCandidate, verify: boolean): Promise<BaseEvaluation> {
@@ -972,7 +986,9 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 	if (destination === 'current' && base.sha !== headSha) {
 		throw new GecoError(
 			'unsupported',
-			`The proper base for this patch is ${shorten(base.sha)} (${base.label}), not HEAD (${shorten(headSha ?? '')}).`,
+			options.base
+				? `The requested base ${shorten(base.sha)} (${base.label}) is not HEAD (${shorten(headSha ?? '')}), so the patch cannot be applied onto the current checkout.`
+				: `The proper base for this patch is ${shorten(base.sha)} (${base.label}), not HEAD (${shorten(headSha ?? '')}).`,
 			'Apply it on a new branch or in a separate worktree instead - that is the whole point of finding the proper base.',
 		);
 	}

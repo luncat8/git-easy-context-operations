@@ -45,6 +45,7 @@
 import type { RepoContext } from './context';
 import { GecoError } from './errors';
 import type { RefInfo } from './git';
+import { HISTORY_REF_SELECTION } from './cleanHistory';
 import { shorten, type RefRestore, type RemoteRefRestore } from './safety';
 
 /** Refs that can keep a branch alive (our own recovery refs deliberately cannot). */
@@ -135,17 +136,33 @@ export async function findRedundantBranches(ctx: RepoContext, options: FindRedun
 	const kept: KeptBranch[] = [];
 	const doomed = new Set<string>();
 
+	// "Is this tip on the line of history in question?" for every candidate in
+	// one `rev-list` pass, instead of one `merge-base --is-ancestor` process per
+	// candidate: a commit is on the line exactly when it is reachable from it.
+	const lineOfHistory = ancestorOf
+		? new Set(await git.revList([ancestorOf]))
+		: undefined;
+
+	// Which refs contain which candidate tip - answered for all candidates with
+	// two git calls (ref tips once, the --parents graph once) instead of one
+	// `for-each-ref --contains` process per candidate, each re-walking history.
+	// The remote-tracking tips are included: they go through the same test in
+	// `redundantRemoteBranches`.
+	const remoteRefs = await git.listRefs(['refs/remotes']);
+	const { tips, containing } = await refContainment(ctx, [
+		...candidates.flatMap((branch) => (lineOfHistory && !lineOfHistory.has(branch.sha) ? [] : [branch.sha])),
+		...remoteRefs.flatMap((ref) => (ref.name.endsWith('/HEAD') || (lineOfHistory && !lineOfHistory.has(ref.sha)) ? [] : [ref.sha])),
+	]);
+
 	for (const branch of candidates) {
 		const ownRef = `refs/heads/${branch.name}`;
 		// Off the line of history in question: not a candidate at all (and not a
-		// \"kept\" branch either - it is simply outside this cleanup).
-		if (ancestorOf && !(await git.isAncestor(branch.sha, ancestorOf))) {
+		// "kept" branch either - it is simply outside this cleanup).
+		if (lineOfHistory && !lineOfHistory.has(branch.sha)) {
 			continue;
 		}
 		// Every ref whose history includes this tip - including the branch itself.
-		const containing = await git.listRefs(HISTORY_REF_PATTERNS, { contains: branch.sha });
-		const keepers = containing
-			.map((ref) => fullRefName(ref))
+		const keepers = [...(containing.get(branch.sha) ?? new Set<string>())]
 			.filter((name) => name !== ownRef && !doomed.has(name));
 
 		if (keepers.length === 0) {
@@ -153,7 +170,7 @@ export async function findRedundantBranches(ctx: RepoContext, options: FindRedun
 				name: branch.name,
 				sha: branch.sha,
 				reason: 'it is the only ref that has these commits',
-				uniqueCommits: await uniqueCommitCount(ctx, branch.name, doomed),
+				uniqueCommits: await uniqueCommitCount(ctx, branch.name, doomed, tips),
 			});
 			continue;
 		}
@@ -168,7 +185,7 @@ export async function findRedundantBranches(ctx: RepoContext, options: FindRedun
 		});
 	}
 
-	const remoteCandidates = await redundantRemoteBranches(ctx, branches, doomed, ancestorOf);
+	const remoteCandidates = await redundantRemoteBranches(ctx, branches, doomed, { containing, lineOfHistory, refs: remoteRefs });
 	redundant.push(...remoteCandidates);
 
 	// Report only the refs that actually survive the batch: a branch scanned
@@ -209,13 +226,13 @@ async function redundantRemoteBranches(
 	ctx: RepoContext,
 	branches: readonly RefInfo[],
 	doomed: Set<string>,
-	ancestorOf?: string,
+	shared: { containing: Map<string, Set<string>>; lineOfHistory?: Set<string>; refs: RefInfo[] },
 ): Promise<RedundantBranch[]> {
 	const { git } = ctx;
 	const remotes = await git.remotes();
 	const defaultBranch = (await git.detectDefaultBranch()).branch;
 	const head = await git.headBranch();
-	const refs = await git.listRefs(['refs/remotes']);
+	const refs = shared.refs;
 	const trackedBy = trackersByRef(branches, refs);
 	const out: RedundantBranch[] = [];
 
@@ -238,7 +255,7 @@ async function redundantRemoteBranches(
 			continue;
 		}
 		// Only the line of history in question (see `ancestorOf`).
-		if (ancestorOf && !(await git.isAncestor(ref.sha, ancestorOf))) {
+		if (shared.lineOfHistory && !shared.lineOfHistory.has(ref.sha)) {
 			continue;
 		}
 		// In use: a local branch that is not going anywhere tracks this name.
@@ -246,9 +263,7 @@ async function redundantRemoteBranches(
 		if (tracking.some((branch) => !doomed.has(`refs/heads/${branch}`))) {
 			continue;
 		}
-		const containing = await git.listRefs(HISTORY_REF_PATTERNS, { contains: ref.sha });
-		const keepers = containing
-			.map((candidate) => fullRefName(candidate))
+		const keepers = [...(shared.containing.get(ref.sha) ?? new Set<string>())]
 			.filter((keeper) => keeper !== full && !doomed.has(keeper));
 		if (keepers.length === 0) {
 			continue;
@@ -481,15 +496,95 @@ async function protectionReason(ctx: RepoContext, branch: RefInfo): Promise<stri
  * Commits that would really be lost: everything on the branch that no *other*
  * surviving ref can reach (branches already marked for deletion do not count).
  */
-async function uniqueCommitCount(ctx: RepoContext, branch: string, doomed: ReadonlySet<string>): Promise<number> {
+async function uniqueCommitCount(
+	ctx: RepoContext,
+	branch: string,
+	doomed: ReadonlySet<string>,
+	tips: readonly { ref: string; sha: string }[],
+): Promise<number> {
 	const ownRef = `refs/heads/${branch}`;
-	const others = (await ctx.git.listRefs(HISTORY_REF_PATTERNS))
-		.map(fullRefName)
+	const others = tips
+		.map((tip) => tip.ref)
 		.filter((name) => name !== ownRef && !doomed.has(name));
 	if (others.length === 0) {
 		return ctx.git.countCommits(ownRef);
 	}
 	return (await ctx.git.revList([ownRef, '--not', ...others])).length;
+}
+
+/**
+ * Which full ref names contain each target sha - answered with two git calls
+ * instead of one `for-each-ref --contains` process per target. A scan over 30
+ * candidate branches used to spawn 30 of them, each walking the whole history
+ * again; here the ref tips are listed once, the `--parents` graph is read once,
+ * and a per-target walk over the children edges collects every commit the
+ * target is an ancestor of - which is exactly what `--contains` answers.
+ */
+async function refContainment(
+	ctx: RepoContext,
+	targets: readonly string[],
+): Promise<{ tips: { ref: string; sha: string }[]; containing: Map<string, Set<string>> }> {
+	const { git } = ctx;
+	const tips: { ref: string; sha: string }[] = [];
+	const listing = await git.tryRun(['for-each-ref', '--format=%(refname) %(objectname) %(*objectname)', ...HISTORY_REF_PATTERNS]);
+	if (listing) {
+		for (const line of listing.split('\n')) {
+			const space = line.indexOf(' ');
+			if (space <= 0) {
+				continue;
+			}
+			const refname = line.slice(0, space);
+			const rest = line.slice(space + 1);
+			const sha = rest.slice(0, rest.indexOf(' '));
+			const peeled = rest.slice(rest.indexOf(' ') + 1);
+			const tip = peeled || sha;
+			if (refname && tip) {
+				tips.push({ ref: refname, sha: tip });
+			}
+		}
+	}
+
+	const containing = new Map<string, Set<string>>();
+	if (tips.length === 0 || targets.length === 0) {
+		return { tips, containing };
+	}
+
+	const graph = await git.tryRun(['rev-list', '--parents', ...HISTORY_REF_SELECTION]);
+	const children = new Map<string, string[]>();
+	if (graph) {
+		for (const line of graph.split('\n')) {
+			const shas = line.split(' ');
+			const commit = shas[0]!;
+			if (!commit) {
+				continue;
+			}
+			for (const parent of shas.slice(1)) {
+				const list = children.get(parent);
+				if (list) {
+					list.push(commit);
+				} else {
+					children.set(parent, [commit]);
+				}
+			}
+		}
+	}
+
+	for (const target of targets) {
+		const set = new Set<string>([target]);
+		const queue = [target];
+		while (queue.length > 0) {
+			const commit = queue.pop()!;
+			for (const child of children.get(commit) ?? []) {
+				if (!set.has(child)) {
+					set.add(child);
+					queue.push(child);
+				}
+			}
+		}
+		// Iterated in `tips` order so the keepers keep the ref listing order.
+		containing.set(target, new Set(tips.filter((tip) => set.has(tip.sha)).map((tip) => tip.ref)));
+	}
+	return { tips, containing };
 }
 
 /**

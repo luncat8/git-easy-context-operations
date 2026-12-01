@@ -740,7 +740,9 @@ export async function writeDeadPathsFile(file: string, deadPaths: readonly strin
 // ------------------------------------------------------------------ helpers
 
 function dedupeSorted(paths: readonly string[]): string[] {
-	return [...new Set(paths)];
+	// Sorted (and deduplicated) so the plan, the report and the manual rescan
+	// script list the same paths in the same, stable order.
+	return [...new Set(paths)].sort();
 }
 
 export function formatBytes(bytes: number): string {
