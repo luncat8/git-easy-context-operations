@@ -17,7 +17,7 @@ import * as vscode from 'vscode';
 import type { Controller } from '../core/controller';
 import type { Settings } from '../core/config';
 import type { GraphCommitRow, GraphRefRow } from '../core/graphRows';
-import { journalOperations, shorten } from '../core/safety';
+import { shorten } from '../core/safety';
 
 export type GecoNodeKind = 'group' | 'commit' | 'branch' | 'backup' | 'journal';
 
@@ -242,7 +242,7 @@ export class GecoHistoryProvider implements vscode.TreeDataProvider<GecoTreeItem
 
 	private async safetyNodes(repoPath: string): Promise<GecoTreeItem[]> {
 		const controller = this.deps.controller();
-		const [points, journal] = await Promise.all([controller.listRecoveryPoints(repoPath), controller.listJournal(repoPath)]);
+		const [points, availability] = await Promise.all([controller.listRecoveryPoints(repoPath), controller.listUndoAvailability(repoPath, this.deps.settings().aggregateUndoLastOperation)]);
 		const items: GecoTreeItem[] = [];
 
 		for (const point of points) {
@@ -259,20 +259,20 @@ export class GecoHistoryProvider implements vscode.TreeDataProvider<GecoTreeItem
 				}),
 			);
 		}
-		const operations = journalOperations(journal, this.deps.settings().aggregateUndoLastOperation);
-		for (const operation of operations.slice().reverse().slice(0, 20)) {
+		for (const { operation, blocked } of availability.slice(0, 20)) {
 			const first = operation.entries[0]!;
 			const checkpoints = operation.entries.length > 1 ? `${operation.entries.length} checkpoints · ` : '';
+			const manual = operation.entries.some((entry) => entry.undo.type === 'none');
 			items.push(
 				new GecoTreeItem(repoPath, 'journal', `${first.kind}: ${first.summary}`, {
-					description: `${checkpoints}${new Date(first.at).toLocaleString()}`,
+					description: `${blocked ? 'Unavailable · ' : manual ? 'Manual steps · ' : ''}${checkpoints}${new Date(first.at).toLocaleString()}`,
 					tooltip: [
 						first.summary,
 						first.at,
 						...operation.entries.slice(1).map((entry) => `Checkpoint: ${entry.kind}: ${entry.summary}`),
-						'Choose "Undo Last Operation" to roll operations back, newest first.',
+						blocked ? `Unavailable: ${blocked} A newer blocked operation also blocks older entries.` : manual ? 'This action includes manual recovery instructions, not an automatic undo.' : 'Local refs checked; remote and worktree operations may still fail. Undo runs newest first.',
 					].join('\n'),
-					icon: 'history',
+					icon: blocked ? 'warning' : 'history',
 					contextValue: 'geco.backup',
 					id: `journal:${operation.id}`,
 				}),

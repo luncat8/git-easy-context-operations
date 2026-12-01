@@ -1459,6 +1459,81 @@ describe('controller - backups, undo and information', () => {
 		}
 	});
 
+	it('reports a changed ref as unavailable without attempting or deleting the undo', async () => {
+		const { repo, shas } = await createLinearRepo();
+		try {
+			await controllerFor(new FakeUI({ inputs: ['edit'] }), repo).rewordCommit(repo.dir, [shas.v04], 'append');
+			const changed = await repo.commit('external commit', { 'external.txt': 'external\n' });
+		const ui = new FakeUI();
+		const controller = controllerFor(ui, repo);
+		const availability = await controller.listUndoAvailability(repo.dir, true);
+		assert.match(availability[0]!.blocked!, /refs\/heads\/main changed/);
+		await controller.undoLastOperation(repo.dir);
+		assert.match(ui.allMessages(), /No recorded operation can currently be undone safely/);
+		assert.equal(ui.confirmCalls.length, 0);
+		assert.equal(await repo.branchSha('main'), changed);
+		assert.equal((await repo.ctx.safety.readJournal()).length, 1);
+		} finally { repo.cleanup(); }
+	});
+
+	it('offers a newer safe undo but excludes an older one blocked by an external commit', async () => {
+		const { repo, shas } = await createLinearRepo();
+		try {
+			await controllerFor(new FakeUI({ inputs: ['first'] }), repo).rewordCommit(repo.dir, [shas.v04], 'append');
+			const external = await repo.commit('external commit', { 'external.txt': 'external\n' });
+			await controllerFor(new FakeUI({ inputs: ['second'] }), repo).rewordCommit(repo.dir, [external], 'append');
+			const ui = new FakeUI({ confirms: [true] });
+			const controller = controllerFor(ui, repo);
+			const availability = await controller.listUndoAvailability(repo.dir, true);
+			assert.equal(availability[0]!.blocked, undefined);
+			assert.match(availability[1]!.blocked!, /refs\/heads\/main changed/);
+			await controller.undoLastOperation(repo.dir);
+			assert.match(ui.allMessages(), /older undo entries are unavailable/);
+			assert.equal(ui.pickCalls.length, 0);
+			assert.equal(await repo.branchSha('main'), external);
+			assert.equal((await repo.ctx.safety.readJournal()).length, 1);
+		} finally { repo.cleanup(); }
+	});
+
+	it('unrelated refs and uncommitted edits do not invalidate a ref-based undo', async () => {
+		const { repo, shas } = await createLinearRepo();
+		try {
+			await controllerFor(new FakeUI({ inputs: ['edit'] }), repo).rewordCommit(repo.dir, [shas.v04], 'append');
+			await repo.gitOk(['branch', 'unrelated', shas.v02!]);
+			repo.write('uncommitted.txt', 'work\n');
+			const ui = new FakeUI({ confirms: [true] });
+			const controller = controllerFor(ui, repo);
+			assert.equal((await controller.listUndoAvailability(repo.dir, true))[0]!.blocked, undefined);
+			await controller.undoLastOperation(repo.dir);
+			assert.equal(await repo.branchSha('main'), shas.v04);
+			assert.equal(repo.read('uncommitted.txt'), 'work\n');
+		} finally { repo.cleanup(); }
+	});
+
+	it('rechecks after confirmation so a changed ref is never overwritten', async () => {
+		const { repo, shas } = await createLinearRepo();
+		try {
+			await controllerFor(new FakeUI({ inputs: ['edit'] }), repo).rewordCommit(repo.dir, [shas.v04], 'append');
+			const ui = new FakeUI();
+			ui.confirm = async () => { await repo.commit('external', { 'race.txt': 'race\n' }); return true; };
+			await controllerFor(ui, repo).undoLastOperation(repo.dir);
+			assert.match(ui.allMessages(), /Undo was not started/);
+			assert.equal((await repo.ctx.safety.readJournal()).length, 1);
+			assert.match(await repo.message('main'), /external/);
+		} finally { repo.cleanup(); }
+	});
+
+	it('makes manual-only journal entries explicit instead of claiming an automatic restoration', async () => {
+		const { repo } = await createLinearRepo();
+		try {
+			await repo.ctx.safety.record({ kind: 'cleanHistory', summary: 'history cleaned', undo: { type: 'none', hint: 'Restore the bundle manually.' } });
+			const ui = new FakeUI({ confirms: [true] });
+			await controllerFor(ui, repo).undoLastOperation(repo.dir);
+			assert.match(ui.messages.at(-1)!.message, /manual steps may be required/);
+			assert.match(ui.messages.at(-1)!.detail!, /Restore the bundle manually/);
+		} finally { repo.cleanup(); }
+	});
+
 	it('lists recovery points and journal entries', async () => {
 		const { repo, shas } = await createLinearRepo();
 		try {

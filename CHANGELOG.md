@@ -4,6 +4,19 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
+## 0.4.42
+
+### Fixed
+
+- Squash keeps all local tags from the selected commits on the combined commit,
+  and moves tags on replayed descendants with them. Undo restores the original
+  tags and branch atomically. Signed tags block the rewrite and existing remote
+  tags require separate updates.
+- Undo checks recorded local ref values across the newest-first sequence before
+  offering it. Entries blocked by external ref changes are retained but marked
+  unavailable; manual-only entries are identified as such. Remote and worktree
+  steps still require their own checks and can fail.
+
 ## 0.4.41
 
 ### Fixed

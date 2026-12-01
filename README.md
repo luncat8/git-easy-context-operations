@@ -21,7 +21,10 @@ and VSCodium, no proposed API needed for the default install.
 
 ## What it does
 
-- **Squash N commits** - combine any contiguous run into one.
+- **Squash N commits** - combine any contiguous run into one. Local tags on
+  the selected commits move to the combined commit; tags on replayed commits
+  follow their respective commits. Signed tags block the squash and existing
+  remote tags are not updated automatically.
 - **Reorder a commit in the list** - move one commit up or down the first-parent
   line (the default `-1` swaps it with the previous one); when files changed in
   between, the flow offers only the farthest safe shift next to *Cancel* -
@@ -93,7 +96,13 @@ and VSCodium, no proposed API needed for the default install.
   its force-push follow-up, create plus checkout, or a fast-forward plus its
   cleanup). The detailed journal is still kept; turn the setting off for the
   original checkpoint-by-checkpoint undo. Entries written before action ids
-  were introduced remain individual checkpoints.
+  were introduced remain individual checkpoints. The journal lives in the
+  shared Git directory at `geco/journal.json` (100 entries by default). Undo
+  checks recorded local ref values in newest-first order; entries blocked by a
+  changed ref are marked unavailable, not discarded. These checks cannot prove
+  that remote or worktree steps will succeed, and some operations provide manual
+  recovery instructions instead of automatic undo. Inspect **Backups & Undo**
+  and the Git reflog before manually restoring anything.
 - **Customize the context menus** - switch every menu item on/off from a native
   checkbox tree (`Git Easy Ops: Customize Context Menus...`).
 - **Remember dialog answers (opt-in)** - with `geco.rememberDialogDecisions` on,
@@ -149,7 +158,7 @@ The built-in **Source Control Graph** needs a proposed VS Code API
 (`contribSourceControlHistoryItemMenu`), which a published extension cannot
 declare - so the repository ships a second build for it. *Install* from -graph.vsix to enable it.
 That build reports itself as `<version>+graph` in the Extensions view (e.g.
-`0.4.41+graph`); the distinct version is what makes VS Code offer the
+`0.4.42+graph`); the distinct version is what makes VS Code offer the
 *Restart Extensions* / *Reload Window* prompt after installing it over the
 publishable build - accept it, otherwise the previous build keeps running.
 

@@ -150,6 +150,7 @@ describe('squashCommits', () => {
 		assert.deepEqual(journal[0]!.undo, {
 			type: 'refs',
 			refs: [{ ref: 'refs/heads/main', restoreTo: shas.v04, expected: result.newTip }],
+			atomicRefs: true,
 			deleteRefs: [result.backupRef],
 		});
 	});
@@ -165,6 +166,81 @@ describe('squashCommits', () => {
 		assert.equal(await repo.branchSha('main'), shas.v04);
 		assert.deepEqual((await repo.log('main')).map((line) => line.subject), ['v0.4', 'v0.3', 'v0.2', 'v0.1']);
 		assert.notEqual(result.newSha, shas.v04);
+	});
+
+	test('all tags on squashed commits move to the combined commit, and replayed tags follow their commit', async () => {
+		await repo.gitOk(['tag', 'older', shas.v02!]);
+		await repo.gitOk(['tag', 'newer', shas.v03!]);
+		await repo.gitOk(['tag', '-a', 'annotated', '-m', 'release notes', shas.v02!]);
+		await repo.gitOk(['tag', '-a', 'nested', '-m', 'outer', 'annotated']);
+		await repo.gitOk(['tag', 'descendant', shas.v04!]);
+		await repo.gitOk(['tag', 'unchanged', shas.v01!]);
+		const oldTag = await repo.gitOk(['rev-parse', 'refs/tags/annotated']);
+		const oldNested = await repo.gitOk(['rev-parse', 'refs/tags/nested']);
+		const oldRaw = await repo.api.raw(['cat-file', 'tag', oldTag]);
+		const result = await squashCommits(repo.ctx, { commits: [shas.v02!, shas.v03!] });
+		for (const name of ['older', 'newer', 'annotated', 'nested']) {
+			assert.equal(await repo.sha(`${name}^{}`), result.newSha, name);
+		}
+		assert.equal(await repo.sha('descendant'), result.newTip);
+		assert.equal(await repo.sha('unchanged'), shas.v01);
+		const newTag = await repo.gitOk(['rev-parse', 'refs/tags/annotated']);
+		assert.equal((await repo.api.raw(['cat-file', 'tag', newTag])).replace(/^object [0-9a-f]+\n/, ''), oldRaw.replace(/^object [0-9a-f]+\n/, ''));
+		assert.equal(result.movedTags.length, 5);
+		assert.ok(!result.otherRefsOnOldHistory.some((name) => name.startsWith('tag:')));
+		await repo.gitOk(['reflog', 'expire', '--expire=now', '--all']);
+		await repo.gitOk(['gc', '--prune=now']);
+		await repo.ctx.safety.undo(result.journal);
+		assert.equal(await repo.branchSha('main'), shas.v04);
+		assert.equal(await repo.sha('older'), shas.v02);
+		assert.equal(await repo.sha('newer'), shas.v03);
+		assert.equal(await repo.sha('descendant'), shas.v04);
+		assert.equal(await repo.gitOk(['rev-parse', 'refs/tags/annotated']), oldTag);
+		assert.equal(await repo.gitOk(['rev-parse', 'refs/tags/nested']), oldNested);
+	});
+
+	test('a changed tag blocks undo without partially restoring the branch or other tags', async () => {
+		await repo.gitOk(['tag', 'older', shas.v02!]);
+		await repo.gitOk(['tag', 'newer', shas.v03!]);
+		const result = await squashCommits(repo.ctx, { commits: [shas.v02!, shas.v03!] });
+		await repo.gitOk(['tag', '-f', 'newer', shas.v01!]);
+		await assert.rejects(() => repo.ctx.safety.undo(result.journal), /update-ref failed/);
+		assert.equal(await repo.branchSha('main'), result.newTip);
+		assert.equal(await repo.sha('older'), result.newSha);
+		assert.equal(await repo.sha('newer'), shas.v01);
+		assert.equal((await repo.ctx.safety.readJournal()).length, 1);
+	});
+
+	test('refuses to invalidate signed tags', async () => {
+		const raw = `object ${shas.v02}\ntype commit\ntag signed\ntagger Test <test@example.com> 1700000000 +0000\n\nrelease\n-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n`;
+		const object = await repo.gitOk(['hash-object', '-t', 'tag', '-w', '--stdin'], { input: raw });
+		await repo.gitOk(['update-ref', 'refs/tags/signed', object]);
+		await expectCode(() => squashCommits(repo.ctx, { commits: [shas.v02!, shas.v03!] }), 'rejected');
+		assert.equal(await repo.branchSha('main'), shas.v04);
+		assert.equal(await repo.gitOk(['rev-parse', 'refs/tags/signed']), object);
+		assert.equal((await repo.ctx.safety.readJournal()).length, 0);
+	});
+
+	test('rolls back tags and branch when journaling fails', async () => {
+		await repo.gitOk(['tag', 'release', shas.v02!]);
+		repo.ctx.safety.record = async () => { throw new Error('journal unavailable'); };
+		await assert.rejects(() => squashCommits(repo.ctx, { commits: [shas.v02!, shas.v03!] }), /journal unavailable/);
+		assert.equal(await repo.branchSha('main'), shas.v04);
+		assert.equal(await repo.sha('release'), shas.v02);
+		assert.deepEqual(await repo.api.refsUnder(repo.ctx.settings.backupRefPrefix), []);
+	});
+
+	test('concurrent tag changes abort the entire squash transaction', async () => {
+		await repo.gitOk(['tag', 'release', shas.v02!]);
+		const original = repo.api.updateRefs.bind(repo.api);
+		repo.api.updateRefs = async (updates, message) => {
+			await repo.gitOk(['tag', '-f', 'release', shas.v01!]);
+			return original(updates, message);
+		};
+		await assert.rejects(() => squashCommits(repo.ctx, { commits: [shas.v02!, shas.v03!] }), /update-ref failed/);
+		assert.equal(await repo.branchSha('main'), shas.v04);
+		assert.equal(await repo.sha('release'), shas.v01);
+		assert.deepEqual(await repo.api.refsUnder(repo.ctx.settings.backupRefPrefix), []);
 	});
 
 	test('a missing commit in the middle of the selection is refused, with the gap named', async () => {

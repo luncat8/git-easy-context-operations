@@ -115,6 +115,13 @@ export function journalOperations(journal: readonly JournalEntry[], aggregate: b
 	return operations;
 }
 
+/** Availability of the newest-to-oldest undo sequence, based on local refs only. */
+export interface UndoAvailability {
+	operation: JournalOperation;
+	/** A mismatch in this operation or a newer one blocks reaching it. */
+	blocked?: string;
+}
+
 export interface RecoveryPoint {
 	kind: 'ref' | 'branch';
 	name: string;
@@ -203,6 +210,55 @@ export class SafetyNet {
 		// remember to do it, and the journal row itself is up to date too.
 		this.announceChange();
 		return full;
+	}
+
+	/**
+	 * Simulate local ref restores in undo order without changing the repository.
+	 * This is advisory: remotes, worktrees, unguarded deletes and future races
+	 * still need the actual undo's checks. Never silently drop journal entries.
+	 */
+	async undoAvailability(journal: readonly JournalEntry[], aggregate: boolean): Promise<UndoAvailability[]> {
+		const operations = journalOperations(journal, aggregate).reverse();
+		const values = new Map<string, string | undefined>();
+		const objects = new Map<string, boolean>();
+		const current = async (ref: string): Promise<string | undefined> => {
+			if (!values.has(ref)) { values.set(ref, await this.git.revParse(ref)); }
+			return values.get(ref);
+		};
+		let blocked: string | undefined;
+		const results: UndoAvailability[] = [];
+		for (const operation of operations) {
+			for (const entry of operation.entries.slice().reverse()) {
+				if (blocked) { break; }
+				if (entry.undo.type !== 'refs') { continue; }
+				for (const worktree of entry.undo.worktrees ?? []) {
+					if (worktree.branch) { values.set(`refs/heads/${worktree.branch}`, undefined); }
+				}
+				for (const ref of entry.undo.refs) {
+					const actual = await current(ref.ref);
+					if (ref.expected && actual !== ref.expected) {
+						blocked = `${ref.ref} changed (expected ${shorten(ref.expected)}, now ${actual ? shorten(actual) : 'missing'}).`;
+						break;
+					}
+					if (!objects.has(ref.restoreTo)) {
+						const check = await this.git.run(['cat-file', '-e', ref.restoreTo]);
+						objects.set(ref.restoreTo, check.exitCode === 0 && !check.timedOut && !check.truncated);
+					}
+					if (!objects.get(ref.restoreTo)) {
+						blocked = `The object ${shorten(ref.restoreTo)} needed for ${ref.ref} is missing or cannot be checked.`;
+						break;
+					}
+					values.set(ref.ref, ref.restoreTo);
+				}
+				if (blocked) { break; }
+				for (const ref of entry.undo.deleteRefs ?? []) {
+					if (ref.startsWith(this.settings.backupRefPrefix)) { values.set(ref, undefined); }
+				}
+				for (const branch of entry.undo.deleteBranches ?? []) { values.set(`refs/heads/${branch}`, undefined); }
+			}
+			results.push({ operation, blocked });
+		}
+		return results;
 	}
 
 	async lastEntry(): Promise<JournalEntry | undefined> {

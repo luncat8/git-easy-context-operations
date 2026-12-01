@@ -10,14 +10,14 @@
  *      a message you can edit (default: the newest commit's message);
  *   2. every descendant of the newest commit up to the branch tip is replayed
  *      with `git commit-tree`, exactly like a reword does;
- *   3. the branch ref moves with `git update-ref <ref> <new> <old>` - atomic, so
- *      a branch that moved in the meantime makes the operation fail instead of
- *      being clobbered.
+ *   3. the branch and local tags move together in a compare-and-swap ref
+ *      transaction; tags on any selected commit point to the combined commit.
  *
  * No working tree, no index, no interactive rebase: like the other rewrite
  * operations this works with uncommitted changes and is undone by one
  * "Git Easy Ops: Undo Last Operation".
  */
+import { randomUUID } from 'node:crypto';
 import type { RepoContext } from './context';
 import type { UpstreamInfo } from './git';
 import { GecoError } from './errors';
@@ -25,6 +25,7 @@ import type { CommitInfo, Git } from './git';
 import { messageSubject, normalizeMessage, previewSubject } from './reword';
 import { discardRecoveryRef, isSignedCommit, rewriteCommit } from './rewrite';
 import { shorten, type JournalEntry } from './safety';
+import { movedTags } from './tagRewrite';
 
 export interface SquashOptions {
 	/** The commits to combine; any order, they are sorted oldest -> newest. */
@@ -73,6 +74,8 @@ export interface SquashResult {
 	/** Local branches / tags that still point at the old (squashed) commits. */
 	otherRefsOnOldHistory: string[];
 	signatureDropped: boolean;
+	/** Local tags moved; existing remote tags are not updated. */
+	movedTags: string[];
 	/** True when the oldest commit was a merge: only its first parent is kept. */
 	mergeParentsDropped: boolean;
 	journal: JournalEntry;
@@ -278,6 +281,9 @@ export async function squashCommits(ctx: RepoContext, options: SquashOptions): P
 
 	const upstreamBefore = await git.upstream(branchName);
 	const backupRef = createBackup ? await safety.hiddenBackupRef(`squash/${branchName}`, branchSha) : undefined;
+	const tagBackupRefs: string[] = [];
+	let refsMoved = false;
+	let updates: { ref: string; value: string; oldValue: string }[] = [];
 	try {
 		const map = new Map<string, string>();
 		const parents = oldestInfo.parents.slice(0, 1);
@@ -305,7 +311,14 @@ export async function squashCommits(ctx: RepoContext, options: SquashOptions): P
 		}
 
 		const newTip = map.get(branchSha) ?? combined;
-		await git.updateRef(branchRef, newTip, { oldValue: branchSha, message: `geco squash ${shorten(newest)}` });
+		const tagUpdates = await movedTags(git, map);
+		const backupGroup = randomUUID();
+		for (const [index, tag] of tagUpdates.entries()) {
+			tagBackupRefs.push(await safety.hiddenBackupRef(`squash-tags/${backupGroup}/${index}`, tag.oldValue));
+		}
+		updates = [{ ref: branchRef, value: newTip, oldValue: branchSha }, ...tagUpdates];
+		await git.updateRefs(updates, `geco squash ${shorten(newest)}`);
+		refsMoved = true;
 
 		const upstream = await git.upstream(branchName);
 		const needsForcePush = !!upstream?.sha && !(await git.isAncestor(upstream.sha, newTip));
@@ -333,8 +346,9 @@ export async function squashCommits(ctx: RepoContext, options: SquashOptions): P
 			summary: `Squashed ${ordered.length} commits into ${shorten(combined)} on ${branchName} ("${previewSubject(message)}")`,
 			undo: {
 				type: 'refs',
-				refs: [{ ref: branchRef, restoreTo: branchSha, expected: newTip }],
-				deleteRefs: backupRef ? [backupRef] : [],
+				refs: updates.map(({ ref, oldValue, value }) => ({ ref, restoreTo: oldValue, expected: value })),
+				atomicRefs: true,
+				deleteRefs: [...(backupRef ? [backupRef] : []), ...tagBackupRefs],
 			},
 		});
 
@@ -354,11 +368,20 @@ export async function squashCommits(ctx: RepoContext, options: SquashOptions): P
 			upstreamBefore,
 			otherRefsOnOldHistory: [...elsewhere],
 			signatureDropped: signed.some(Boolean),
+			movedTags: tagUpdates.map((tag) => tag.ref.slice('refs/tags/'.length)),
 			mergeParentsDropped: oldestInfo.parents.length > 1,
 			journal,
 		};
 	} catch (error) {
+		if (refsMoved) {
+			try {
+				await git.updateRefs(updates.map(({ ref, value, oldValue }) => ({ ref, value: oldValue, oldValue: value })), 'geco squash rollback');
+			} catch {
+				throw new GecoError('rejected', 'Squash could not be journaled or rolled back because refs changed.', `Recovery point: ${backupRef ?? branchSha}. ${String(error)}`);
+			}
+		}
 		await discardRecoveryRef(git, backupRef);
+		for (const ref of tagBackupRefs) { await discardRecoveryRef(git, ref); }
 		throw error;
 	}
 }

@@ -83,7 +83,7 @@ import { assessGraphMenu, graphMenuFixOptions, GRAPH_MENU_PROPOSALS, type ArgvSt
 import { addProposedApi } from './argvJson';
 import { addProductProposals } from './productJson';
 import { buildGraphRows, refRowsAt, type GraphCommitRow, type GraphRefRow } from './graphRows';
-import { createOperationId, journalOperations, shorten, timestamp, type JournalEntry, type RecoveryPoint } from './safety';
+import { createOperationId, shorten, timestamp, type JournalEntry, type RecoveryPoint, type UndoAvailability } from './safety';
 import { remoteToWebUrl } from './webLink';
 import {
 	analyzeDeadPaths,
@@ -728,6 +728,7 @@ export class Controller {
 				`  message:  ${JSON.stringify(messageSubject(result.message))}`,
 				`  tip:      ${shorten(result.oldTip)} -> ${shorten(result.newTip)}`,
 				`  replayed commits after the squash: ${result.rewritten.length - 1}`,
+				result.movedTags.length ? `  moved local tags: ${result.movedTags.join(', ')} (existing remote tags are not updated)` : '',
 				result.base ? `  parent of the combined commit: ${shorten(result.base)}` : '  the combined commit is a root commit',
 				result.backupRef ? `  recovery point: ${result.backupRef}` : '',
 				result.needsForcePush ? `  a force push to ${result.upstreamRef ?? 'the remote'} is needed` : '',
@@ -747,7 +748,8 @@ export class Controller {
 		actions.push(ACTIONS.undo);
 
 		const message = `Squashed ${result.squashed.length} commits into ${shorten(result.newSha)} on ${result.branch}: "${previewSubject(result.message)}"`
-			+ (autoPushed ? ` - automatically force-pushed to ${result.upstreamRef} with lease.` : result.needsForcePush ? ` - ${result.upstreamRef ?? 'the remote'} now needs a force push.` : '.');
+			+ (autoPushed ? ` - automatically force-pushed to ${result.upstreamRef} with lease.` : result.needsForcePush ? ` - ${result.upstreamRef ?? 'the remote'} now needs a force push.` : '.')
+			+ (result.movedTags.length ? ' Local tags moved; existing remote tags are not updated.' : '');
 
 		// Report, not question - and the Force Push button the user just
 		// pressed is the answer to "push anyway?", so the flow does not ask it
@@ -3138,7 +3140,17 @@ export class Controller {
 			await this.ui.message('info', 'Nothing to undo: no Git Easy Ops operation was recorded for this repository.');
 			return;
 		}
-		const newestFirst = journalOperations(journal, this.settings.aggregateUndoLastOperation).reverse();
+		const availability = await ctx.safety.undoAvailability(journal, this.settings.aggregateUndoLastOperation);
+		const blocked = availability.find((item) => item.blocked);
+		const newestFirst = availability.filter((item) => !item.blocked).map((item) => item.operation);
+		if (blocked) { this.ui.log(`Undo unavailable: ${blocked.blocked} This and older entries are retained in the journal.`); }
+		if (newestFirst.length === 0) {
+			await this.ui.message('warn', 'No recorded operation can currently be undone safely.', `${blocked?.blocked ?? ''} The journal and recovery points are kept; inspect them before restoring anything.`);
+			return;
+		}
+		if (blocked && !skipPicker) {
+			await this.ui.message('warn', 'Some older undo entries are unavailable and are not offered.', `${blocked.blocked} The entries and recovery points are kept.`);
+		}
 		let index = 0;
 		if (!skipPicker && newestFirst.length > 1) {
 			const picked = await this.ui.pick(
@@ -3146,16 +3158,18 @@ export class Controller {
 					const first = item.entries[0]!;
 					const checkpoints = item.entries.length > 1 ? ` - ${item.entries.length} checkpoints` : '';
 					return {
-						label: `${first.kind} - ${first.summary}`,
+						label: `${item.entries.some((entry) => entry.undo.type === 'none') ? '[manual instructions] ' : ''}${first.kind} - ${first.summary}`,
 						description: `${new Date(first.at).toLocaleString()}${checkpoints}${i > 0 ? ` - also undoes ${i} newer operation${i === 1 ? '' : 's'}` : ''}`,
 						value: i,
 					};
 				}),
 				{
 					title: 'Undo which operation?',
-					placeholder: this.settings.aggregateUndoLastOperation
-						? 'Newest action first - an older action also undoes the newer ones'
-						: 'Newest first - an older entry also undoes the newer ones',
+					placeholder: blocked
+						? `Older entries unavailable: ${blocked.blocked}`
+						: this.settings.aggregateUndoLastOperation
+							? 'Newest action first - an older action also undoes the newer ones'
+							: 'Newest first - an older entry also undoes the newer ones',
 				},
 			);
 			if (picked === undefined) {
@@ -3189,10 +3203,21 @@ export class Controller {
 			}
 		}
 
+		// Recheck after the picker/confirmation: a mismatch in a later checkpoint
+		// must not leave a multi-step undo partially applied when it was visible.
+		const latest = await ctx.safety.readJournal();
+		const rechecked = await ctx.safety.undoAvailability(latest, this.settings.aggregateUndoLastOperation);
+		const selectedIds = selectedOperations.map((operation) => operation.id);
+		if (selectedIds.some((id, i) => rechecked[i]?.operation.id !== id || rechecked[i]?.blocked)) {
+			await this.ui.message('warn', 'Undo was not started because the journal or a required ref changed.', rechecked.find((item) => item.blocked)?.blocked);
+			return;
+		}
 		const restored: string[] = [];
+		const manualHints: string[] = [];
 		for (const entry of entries) {
 			const result = await this.ui.withProgress('Undoing', () => ctx.safety.undo(entry));
 			restored.push(...result.restored);
+			if (entry.undo.type === 'none') { manualHints.push(...result.messages); }
 			this.ui.log([`Undid: ${entry.summary}`, ...result.restored.map((r) => `  restored ${r}`), ...result.messages.map((m) => `  ${m}`)].join('\n'));
 		}
 		const summary = entries.length === 1
@@ -3202,7 +3227,7 @@ export class Controller {
 				: this.settings.aggregateUndoLastOperation
 					? `${selectedOperations.length} operations / ${entries.length} checkpoints (newest: ${entries[0]!.summary})`
 					: `${entries.length} operations (newest: ${entries[0]!.summary})`;
-		await this.ui.message('info', `Undone: ${summary}${restored.length > 0 ? ` (${restored.join(', ')})` : ''}`);
+		await this.ui.message('info', `${manualHints.length ? 'Undo processed (manual steps may be required)' : 'Undone'}: ${summary}${restored.length > 0 ? ` (${restored.join(', ')})` : ''}`, manualHints.join('\n') || undefined);
 	}
 
 	async showBackups(cwd: string): Promise<void> {
@@ -3486,6 +3511,11 @@ export class Controller {
 
 	async listRecoveryPoints(cwd: string): Promise<RecoveryPoint[]> {
 		return this.contextFor(cwd).safety.listRecoveryPoints();
+	}
+
+	async listUndoAvailability(cwd: string, aggregate: boolean): Promise<UndoAvailability[]> {
+		const safety = this.contextFor(cwd).safety;
+		return safety.undoAvailability(await safety.readJournal(), aggregate);
 	}
 
 	async listJournal(cwd: string): Promise<JournalEntry[]> {
