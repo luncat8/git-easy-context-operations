@@ -1,0 +1,1224 @@
+diff --git a/.gitignore b/.gitignore
+index aaada89..284b119 100755
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,3 @@
+-node_modules/
+-.vscode/
+\ No newline at end of file
++node_modules/
++.vscode/
++dist/
+diff --git a/findings-pitfalls.md b/findings-pitfalls.md
+index e69de29..ed96a9c 100755
+--- a/findings-pitfalls.md
++++ b/findings-pitfalls.md
+@@ -0,0 +1,22 @@
++# findings & pitfalls
++
++## rover route progress (gemini-4-neon-xh prototype)
++
++- A "solved" waypoint must be matched by **id plus position**, not id alone. Earth's plan keeps a point
++  after the rover drove it (the downlink lags), so the operator can drag that same id somewhere new —
++  position-only or id-only matching either re-drives finished points or ignores a legitimate new goal.
++- `RoverState` clones share `solvedWaypoints` by reference. Never `push` into it in `stepRoverPhysics`;
++  append by replacing the array (`[...old, item]`). Same rule for anything else added to `RoverState`.
++- Pruning the Earth-side plan needs the *emitting* time of the telemetry packet, not the receive time: a
++  point can be solved, re-planned, and solved again while two packets are in flight. Compare the command's
++  `appliedAt` against `lastReported.simTime`.
++- Returns/retraces must be sent with **fresh ids**. Reusing solved ids makes the rover skip its own trail.
++
++## repo housekeeping
++
++- `.gitignore` has no trailing newline; `printf ... >> .gitignore` glues the new entry onto the last line
++  and silently drops it from the ignore list. Rewrite the whole file instead.
++- The prototype `vite.config.ts` needs `server.allowedHosts: true` or the Arena preview host is rejected
++  with HTTP 403 (the sandbox serves from a generated `*.e2b.app` origin).
++- `MapViewport.tsx` is ~975 lines; the canvas draw loop keeps growing. Next plan should split the draw
++  passes into `sim/` modules (moves only, no behaviour change).
+diff --git a/plan-rover-views-route.md b/plan-rover-views-route.md
+new file mode 100644
+index 0000000..6406613
+--- /dev/null
++++ b/plan-rover-views-route.md
+@@ -0,0 +1,44 @@
++# plan: three rover views on the map + route progress that survives a command update
++
++Scope: `prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript` only.
++Source of truth for intent: `draft/draft.md` ("draw rover: last reported, predicted, debug real" and
++"rover continue movement with updated task (do not restart task) ... discard old commands, know what
++points were already solved and what current segment").
++
++## 0.1 rover views (map marker pass)
++
++Three markers exist in the sim already: `lastReported` (Earth knowledge, T-OWLT), `prediction.stateAtArrival`
++(Earth forecast at T+OWLT), `trueRover` (debug truth). They must read as three different things, not three
++triangles on top of each other.
++
++- shape: all three are the 9px triangle (draft). Reported = solid fill, predicted = translucent fill + dashed
++  outline, real = thin outline only.
++- colour: reported cyan (rose while over safe speed), predicted amber, real green (debug).
++- label: one pill each, `RPT -Ns`, `PRED +Ns`, `REAL`. Pills are placed in priority order and pushed to a
++  free corner when their default spot is taken by an earlier pill.
++- collapse rule: a marker whose centre sits within 9 css px of a higher-priority kept marker is not drawn as
++  a triangle. It becomes a 2px colour dot (dark ring) and contributes no label; the kept pill gains `=PRED`
++  / `=REAL` so the collapse is quantified instead of silent. Priority: reported > predicted > real.
++- toggles: `RPT`, `PRD`, `REAL` in the map ribbon. Drawing happens in one module so the rule lives in one place.
++
++## 0.2 route progress (do not restart a solved point)
++
++Defect today: a command arrival does `route = command.waypoints`. The operator plan still holds points the
++rover already drove through (Earth learns about them only after the downlink), so the rover drives backwards
++to re-solve them.
++
++- rover records solved waypoint ids (`RoverState.solvedWaypointIds`, append-only, capped). Shared by
++  reference between physics steps because it is copy-on-write — clones never push in place.
++- command arrival filters out solved ids. The active segment (`route[0]`) is not solved yet, so it survives
++  the replacement and the rover keeps rolling instead of stopping and restarting.
++- Earth prunes a planned point only when a telemetry packet proves the rover solved it. Pruned points move
++  to `doneWaypoints` and stay on the map as dim ticks, so the plan history stays readable.
++- `RETURN` command: reverses `doneWaypoints` into a fresh route with new ids (old ids are solved and would be
++  skipped), then appends the base station. The rover retraces its own confirmed trail home.
++
++## validation
++
++- `npx tsc --noEmit`, `npm run build`.
++- manual: plot 3 points, let the rover solve the first, move the last one mid-flight — rover must keep heading
++  to the current target, never reverse. `REAL` marker must sit under the prediction while it is accurate and
++  separate visibly when terrain slows the rover. `RETURN` must send the trail reversed plus base.
+diff --git a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/experiments/route_skip_check.ts b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/experiments/route_skip_check.ts
+new file mode 100644
+index 0000000..cc95e3c
+--- /dev/null
++++ b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/experiments/route_skip_check.ts
+@@ -0,0 +1,151 @@
++// owns: headless check that an updated command continues the mission instead of re-solving finished points
++// edit for: route-progress invariants (solved skip, confirmation pruning, return path)
++
++import { MissionSimulation } from '../src/sim/engine';
++import { stepRoverPhysics } from '../src/sim/physics';
++
++const sim = new MissionSimulation(4207);
++sim.simSpeed = 1;
++sim.targetMaxSpeed = 1.0;
++
++function advance(seconds: number): void {
++	const dt = 0.1;
++	for (let t = 0; t < seconds; t += dt) sim.tick(dt / sim.simSpeed);
++}
++
++const print = (tag: string): void => {
++	console.log(
++		`${tag} t=${sim.simTime.toFixed(0)} planned=${sim.plannedWaypoints.map((w) => w.id)} ` +
++			`done=${sim.doneWaypoints.map((w) => w.id)} route=${sim.trueRover.route.map((w) => w.id)} ` +
++			`solved=${sim.trueRover.solvedWaypoints.map((w) => w.id).join('|')} pos=${sim.trueRover.x.toFixed(1)},${sim.trueRover.y.toFixed(1)}`
++	);
++};
++
++// three points ahead of the landing site
++const sx = sim.trueRover.x;
++const sy = sim.trueRover.y;
++sim.appendWaypoint(sx + 12, sy);
++sim.appendWaypoint(sx + 24, sy);
++sim.appendWaypoint(sx + 36, sy);
++print('start');
++
++let backwardsSteps = 0;
++let lastX = sim.trueRover.x;
++
++let reSolved = 0;
++let solvedHigh = 0;
++
++for (let i = 0; i < 6000; i++) {
++	advance(0.1);
++	// rover physically moving back toward the landing site is the defect we are guarding
++	// a shrinking solved list would mean a point was re-opened and driven again
++	if (sim.trueRover.solvedWaypoints.length < solvedHigh) reSolved++;
++	solvedHigh = Math.max(solvedHigh, sim.trueRover.solvedWaypoints.length);
++	const dx = sim.trueRover.x - lastX;
++	if (dx < -0.01 && sim.trueRover.speed > 0.05) backwardsSteps++;
++	lastX = sim.trueRover.x;
++
++	// operator nudges the last point every so often, exactly like a drag-to-reroute
++	if (i === 900) {
++		const last = sim.plannedWaypoints[sim.plannedWaypoints.length - 1];
++		if (last) sim.moveWaypoint(last.id, sx + 40, sy + 6, true);
++		print('after-move');
++	}
++	if (i === 1800 && sim.plannedWaypoints.length > 0) {
++		sim.appendWaypoint(sx + 40, sy + 18);
++		print('after-append');
++	}
++}
++
++print('end');
++console.log(`backwards_steps=${backwardsSteps} solved_list_regressions=${reSolved}`);
++
++// same route replays identically through the predictor (no in-place mutation of shared state)
++const probe = new MissionSimulation(4207);
++const before = probe.trueRover.solvedWaypoints.length;
++const base = probe.lastReported;
++stepRoverPhysics(base, probe.map, 0.1, true);
++console.log(`shared_ids_untouched=${base.solvedWaypoints.length === before}`);
++
++// return command builds a reversed trail with fresh ids
++const ret = new MissionSimulation(4207);
++ret.targetMaxSpeed = 1.0;
++ret.appendWaypoint(ret.trueRover.x + 10, ret.trueRover.y);
++ret.appendWaypoint(ret.trueRover.x + 20, ret.trueRover.y);
++for (let t = 0; t < 900; t += 0.1) ret.tick(0.1);
++const oldDone = ret.doneWaypoints.map((w) => w.id);
++ret.commandRoverHome();
++const ids = ret.plannedWaypoints.map((w) => w.id);
++console.log(`return_planned=${ids.length} return_old_done=${oldDone} fresh=${ids.every((id) => !oldDone.includes(id))}`);
++console.log(`return_last_is_base=${Math.round(ret.plannedWaypoints[ret.plannedWaypoints.length - 1].x)},${Math.round(ret.plannedWaypoints[ret.plannedWaypoints.length - 1].y)} base=${Math.round(ret.map.baseStation.x)},${Math.round(ret.map.baseStation.y)}`);
++
++// A planned point the rover already solved (downlink not back yet) dragged elsewhere must be honoured
++const drag = new MissionSimulation(4207);
++drag.targetMaxSpeed = 1.0;
++const dx0 = drag.trueRover.x;
++const dy0 = drag.trueRover.y;
++drag.setDirectDestination(dx0 + 8, dy0);
++drag.appendWaypoint(dx0 + 8, dy0 + 26);
++const targetId = drag.plannedWaypoints[0].id;
++
++// stop the moment the rover has solved it but Earth still believes it is pending
++let caught = false;
++for (let t = 0; t < 900 && !caught; t += 0.1) {
++	drag.tick(0.1);
++	const solved = drag.trueRover.solvedWaypoints.some((s) => s.id === targetId);
++	caught = solved && drag.plannedWaypoints.some((w) => w.id === targetId);
++}
++drag.moveWaypoint(targetId, dx0 + 8, dy0 + 44, true);
++for (let t = 0; t < 1800; t += 0.1) drag.tick(0.1);
++const honoured = drag.trueRover.solvedWaypoints.some((s) => s.id === targetId && s.y > dy0 + 38);
++console.log(`gap_caught=${caught} dragged_goal_honoured=${honoured} y=${drag.trueRover.y.toFixed(1)}`);
++
++// Marker layout: 3 views stay separate, co-located ones collapse to dots with a stated suffix
++import { planRoverMarkers, RoverMarkerInput } from '../src/sim/roverMarkers';
++
++function pillOverlaps(plan: ReturnType<typeof planRoverMarkers>): number {
++	const rects = plan
++		.filter((m) => !m.dot)
++		.map((m) => ({ x: m.labelX - 4, y: m.labelY, w: m.labelW, h: 12 }));
++	let hits = 0;
++	for (let i = 0; i < rects.length; i++) {
++		for (let j = i + 1; j < rects.length; j++) {
++			const a = rects[i];
++			const b = rects[j];
++			if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) hits++;
++		}
++	}
++	return hits;
++}
++
++const apart: RoverMarkerInput[] = [
++	{ kind: 'reported', x: 120, y: 120, heading: 0, label: 'RPT -12s' },
++	{ kind: 'predicted', x: 150, y: 130, heading: 0.4, label: 'PRED +8s' },
++	{ kind: 'truth', x: 96, y: 168, heading: 1.1, label: 'REAL' },
++];
++const planApart = planRoverMarkers(apart, 0.8, 400);
++console.log(
++	`apart_triangles=${planApart.filter((m) => !m.dot).length} apart_dots=${planApart.filter((m) => m.dot).length} ` +
++		`pill_overlaps=${pillOverlaps(planApart)}`
++);
++
++const together: RoverMarkerInput[] = [
++	{ kind: 'reported', x: 200, y: 200, heading: 0, label: 'RPT -12s' },
++	{ kind: 'predicted', x: 200.6, y: 200.4, heading: 0, label: 'PRED +8s' },
++	{ kind: 'truth', x: 200, y: 200, heading: 0, label: 'REAL' },
++];
++const planTogether = planRoverMarkers(together, 1, 512);
++const kept = planTogether.filter((m) => !m.dot);
++console.log(
++	`together_triangles=${kept.length} together_dots=${planTogether.filter((m) => m.dot).length} ` +
++		`label="${kept[0] ? kept[0].label : ''}" pill_overlaps=${pillOverlaps(planTogether)}`
++);
++
++const corner: RoverMarkerInput[] = [
++	{ kind: 'reported', x: 508, y: 508, heading: 0, label: 'RPT -40s' },
++	{ kind: 'predicted', x: 506, y: 506, heading: 0, label: 'PRED +40s' },
++];
++const planCorner = planRoverMarkers(corner, 1, 512);
++console.log(
++	`corner_clamped=${planCorner.filter((m) => !m.dot).every((m) => m.labelX >= 4 && m.labelX + m.labelW <= 508 && m.labelY + 12 <= 508)}`
++);
+diff --git a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/App.tsx b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/App.tsx
+index ef2c6b3..61c1b8b 100755
+--- a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/App.tsx
++++ b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/App.tsx
+@@ -14,6 +14,7 @@ import {
+   MapLayer,
+   MapOverlays,
+   RoverState,
++  RoverViewToggles,
+   TerrainProbe,
+ } from './sim/types';
+ 
+@@ -80,9 +81,13 @@ export function App() {
+     obstaclesTint: false,
+     rfRings: false,
+     losRay: true,
+-    showTruth: false,
+     grid: false,
+   });
++  const [roverView, setRoverView] = useState<RoverViewToggles>({
++    reported: true,
++    predicted: true,
++    truth: false,
++  });
+ 
+   const [snap, setSnap] = useState<UiSnapshot>(() => captureSnapshot(typedSimRef.current));
+ 
+@@ -153,6 +158,16 @@ export function App() {
+     setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
+   }, []);
+ 
++  const handleToggleView = useCallback((key: keyof RoverViewToggles) => {
++    setRoverView((prev) => ({ ...prev, [key]: !prev[key] }));
++  }, []);
++
++  const handleReturnToBase = useCallback(() => {
++    const sim = typedSimRef.current;
++    sim.commandRoverHome();
++    setSnap(captureSnapshot(sim));
++  }, [typedSimRef]);
++
+   const handleChangeTargetMaxSpeed = useCallback(
+     (speed: number) => {
+       setTargetMaxSpeed(speed);
+@@ -217,6 +232,9 @@ export function App() {
+             onChangeLayer={setLayer}
+             overlays={overlays}
+             onToggleOverlay={handleToggleOverlay}
++            view={roverView}
++            onToggleView={handleToggleView}
++            onReturnToBase={handleReturnToBase}
+             clickMode={clickMode}
+             onChangeClickMode={setClickMode}
+             targetMaxSpeed={targetMaxSpeed}
+diff --git a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/components/MapViewport.tsx b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/components/MapViewport.tsx
+index 4d0d872..80c154e 100755
+--- a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/components/MapViewport.tsx
++++ b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/components/MapViewport.tsx
+@@ -1,8 +1,8 @@
+ import React, { useEffect, useRef, useState, useCallback } from 'react';
+ import {
+   Compass,
+-  Eye,
+   Grid3X3,
++  Home,
+   Layers,
+   MapPin,
+   Navigation,
+@@ -17,20 +17,59 @@ import {
+   bakeStaticMapLayers,
+   updateMeasuredRfLayer,
+ } from '../sim/mapRenderer';
++import {
++  drawRoverMarkers,
++  planRoverMarkers,
++  RoverMarkerInput,
++} from '../sim/roverMarkers';
+ import { RF_BLACKOUT_THRESHOLD_DBM, RF_WEAK_THRESHOLD_DBM } from '../sim/terrain';
+ import {
+   MAP_SIZE,
+   MapLayer,
+   MapOverlays,
++  RoverViewToggles,
+   TerrainProbe,
+ } from '../sim/types';
+ 
++const ROVER_VIEW_TABS: Array<{
++  id: keyof RoverViewToggles;
++  label: string;
++  title: string;
++  dotClass: string;
++  activeClass: string;
++}> = [
++  {
++    id: 'reported',
++    label: 'RPT',
++    title: 'Last reported position (delayed by one-way light time)',
++    dotClass: 'bg-sky-400',
++    activeClass: 'bg-sky-500/20 text-sky-200',
++  },
++  {
++    id: 'predicted',
++    label: 'PRD',
++    title: 'Predicted position when a signal sent now arrives',
++    dotClass: 'bg-amber-400',
++    activeClass: 'bg-amber-500/20 text-amber-200',
++  },
++  {
++    id: 'truth',
++    label: 'REAL',
++    title: 'True rover position on the planet (debug view)',
++    dotClass: 'bg-emerald-400',
++    activeClass: 'bg-emerald-500/20 text-emerald-200',
++  },
++];
++
+ interface MapViewportProps {
+   simRef: React.MutableRefObject<MissionSimulation>;
+   layer: MapLayer;
+   onChangeLayer: (layer: MapLayer) => void;
+   overlays: MapOverlays;
+   onToggleOverlay: (key: keyof MapOverlays) => void;
++  view: RoverViewToggles;
++  onToggleView: (key: keyof RoverViewToggles) => void;
++  onReturnToBase: () => void;
+   clickMode: 'append' | 'direct';
+   onChangeClickMode: (mode: 'append' | 'direct') => void;
+   targetMaxSpeed: number;
+@@ -40,51 +79,15 @@ interface MapViewportProps {
+   terrainSeed: number;
+ }
+ 
+-/** Draw an exact 9px pointing triangle rover icon at screen coordinates (sx, sy) */
+-function drawRoverTriangle9px(
+-  ctx: CanvasRenderingContext2D,
+-  sx: number,
+-  sy: number,
+-  heading: number,
+-  opts: {
+-    fill: string;
+-    stroke: string;
+-    dashed?: boolean;
+-    alpha?: number;
+-  }
+-) {
+-  ctx.save();
+-  ctx.translate(sx, sy);
+-  ctx.rotate(heading);
+-  ctx.globalAlpha = opts.alpha ?? 1;
+-
+-  // Exact 9px length from tip (+4.5) to base (-4.5), sleek 7.6px rear span
+-  ctx.beginPath();
+-  ctx.moveTo(4.5, 0);
+-  ctx.lineTo(-4.5, -3.8);
+-  ctx.lineTo(-2.7, 0);
+-  ctx.lineTo(-4.5, 3.8);
+-  ctx.closePath();
+-
+-  if (opts.fill !== 'none') {
+-    ctx.fillStyle = opts.fill;
+-    ctx.fill();
+-  }
+-  ctx.lineWidth = 1.25;
+-  if (opts.dashed) {
+-    ctx.setLineDash([2, 1.5]);
+-  }
+-  ctx.strokeStyle = opts.stroke;
+-  ctx.stroke();
+-  ctx.restore();
+-}
+-
+ export const MapViewport: React.FC<MapViewportProps> = ({
+   simRef,
+   layer,
+   onChangeLayer,
+   overlays,
+   onToggleOverlay,
++  view,
++  onToggleView,
++  onReturnToBase,
+   clickMode,
+   onChangeClickMode,
+   targetMaxSpeed,
+@@ -109,6 +112,8 @@ export const MapViewport: React.FC<MapViewportProps> = ({
+   layerRef.current = layer;
+   const overlaysRef = useRef(overlays);
+   overlaysRef.current = overlays;
++  const viewRef = useRef(view);
++  viewRef.current = view;
+   const hoveredWpRef = useRef(hoveredWpId);
+   hoveredWpRef.current = hoveredWpId;
+   const draggingWpRef = useRef(draggingWpId);
+@@ -290,6 +295,7 @@ export const MapViewport: React.FC<MapViewportProps> = ({
+           const scale = cssSide / MAP_SIZE;
+           const curLayer = layerRef.current;
+           const ov = overlaysRef.current;
++          const view3 = viewRef.current;
+ 
+           // 1. Base 512x512 map bitmap scaled smoothly preserving 1:1 aspect
+           ctx.imageSmoothingEnabled = true;
+@@ -499,6 +505,27 @@ export const MapViewport: React.FC<MapViewportProps> = ({
+             }
+           }
+ 
++          // 8b. Solved points stay visible as dim ticks: the plan keeps its history, and RETURN retraces it
++          const done = sim.doneWaypoints;
++          if (done.length > 0) {
++            ctx.save();
++            ctx.strokeStyle = 'rgba(52, 211, 153, 0.38)';
++            ctx.lineWidth = 1.2;
++            for (const wp of done) {
++              const dx = wp.x * scale;
++              const dy = wp.y * scale;
++              ctx.beginPath();
++              ctx.arc(dx, dy, 3.4, 0, Math.PI * 2);
++              ctx.stroke();
++              ctx.beginPath();
++              ctx.moveTo(dx - 1.7, dy);
++              ctx.lineTo(dx - 0.4, dy + 1.4);
++              ctx.lineTo(dx + 2, dy - 1.6);
++              ctx.stroke();
++            }
++            ctx.restore();
++          }
++
+           // 9. Operator's Planned / Transmitted Route Waypoints (Draggable!)
+           const wps = sim.plannedWaypoints;
+           if (wps.length > 0) {
+@@ -581,86 +608,49 @@ export const MapViewport: React.FC<MapViewportProps> = ({
+           ctx.fillText('BASE', 9, 3);
+           ctx.restore();
+ 
+-          // 11. Optional True Planet Rover Ghost (Debug / Verify Predictor Accuracy)
+-          if (ov.showTruth) {
+-            const tr = sim.trueRover;
+-            drawRoverTriangle9px(ctx, tr.x * scale, tr.y * scale, tr.heading, {
+-              fill: 'rgba(16, 185, 129, 0.35)',
+-              stroke: '#34d399',
+-              alpha: 0.9,
++          // 11. The three rover views. Nothing here is optional-cosmetic: reported is what Earth knows,
++          // predicted is where a signal sent now would find the rover, truth is the simulation itself.
++          const markerInputs: RoverMarkerInput[] = [];
++          if (view3.reported) {
++            markerInputs.push({
++              kind: 'reported',
++              x: rpt.x,
++              y: rpt.y,
++              heading: rpt.heading,
++              label: `RPT -${Math.max(0, sim.simTime - rpt.simTime).toFixed(0)}s`,
++              alert: rpt.overSpeed > 0.04,
++            });
++          }
++          if (view3.predicted) {
++            markerInputs.push({
++              kind: 'predicted',
++              x: pred.x,
++              y: pred.y,
++              heading: pred.heading,
++              label: `PRED +${sim.currentOwlt.toFixed(0)}s`,
++            });
++          }
++          if (view3.truth) {
++            markerInputs.push({
++              kind: 'truth',
++              x: sim.trueRover.x,
++              y: sim.trueRover.y,
++              heading: sim.trueRover.heading,
++              label: 'REAL',
+             });
+           }
+-
+-          // 12. PREDICTED ROVER AT SIGNAL ARRIVAL (T + OWLT) — 9px Triangle Icon (Amber)
+-          const predX = pred.x * scale;
+-          const predY = pred.y * scale;
+-          // Subtle targeting reticle around predicted position
+-          ctx.save();
+-          ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+-          ctx.lineWidth = 1;
+-          ctx.setLineDash([2, 2]);
+-          ctx.beginPath();
+-          ctx.arc(predX, predY, 8.5, 0, Math.PI * 2);
+-          ctx.stroke();
+-          ctx.restore();
+-
+-          drawRoverTriangle9px(ctx, predX, predY, pred.heading, {
+-            fill: 'rgba(245, 158, 11, 0.35)',
+-            stroke: '#fbbf24',
+-            dashed: false,
+-          });
+-
+-          // 13. LAST REPORTED ROVER POSITION (T - OWLT) — Exact 9px Triangle Icon (Signal Cyan)
+-          const rptX = rpt.x * scale;
+-          const rptY = rpt.y * scale;
+-          // Subtle glow behind 9px icon for instant legibility
+-          ctx.save();
+-          ctx.beginPath();
+-          ctx.arc(rptX, rptY, 7.5, 0, Math.PI * 2);
+-          ctx.fillStyle = rpt.overSpeed > 0.04 ? 'rgba(244, 63, 94, 0.25)' : 'rgba(56, 189, 248, 0.22)';
+-          ctx.fill();
+-          ctx.restore();
+-
+-          drawRoverTriangle9px(ctx, rptX, rptY, rpt.heading, {
+-            fill: rpt.overSpeed > 0.04 ? '#f43f5e' : '#38bdf8',
+-            stroke: '#070a10',
+-          });
+-
+-          // Crisp offset micro-tags showing temporal lag directly on map
+-          ctx.save();
+           ctx.font = '600 9px "JetBrains Mono", monospace';
+-          const ageSec = Math.max(0, sim.simTime - rpt.simTime);
+-          const owltSec = sim.currentOwlt;
+-
+-          const drawPill = (tx: number, ty: number, text: string, bg: string, fg: string) => {
+-            const w = ctx.measureText(text).width + 8;
+-            const px = Math.max(4, Math.min(cssSide - w - 4, tx));
+-            const py = Math.max(12, Math.min(cssSide - 4, ty));
+-            ctx.fillStyle = bg;
+-            ctx.fillRect(px, py - 9, w, 12);
+-            ctx.fillStyle = fg;
+-            ctx.fillText(text, px + 4, py);
+-          };
+-
+-          drawPill(
+-            rptX + 9,
+-            rptY - 5,
+-            `RPT -${ageSec.toFixed(0)}s`,
+-            'rgba(7, 15, 28, 0.84)',
+-            '#38bdf8'
+-          );
+-
+-          // Offset predicted tag cleanly so it doesn't collide when rover is parked
+-          const sep = Math.hypot(predX - rptX, predY - rptY);
+-          const predTagY = sep < 24 ? predY + 18 : predY - 5;
+-          drawPill(
+-            predX + 9,
+-            predTagY,
+-            `PRED +${owltSec.toFixed(0)}s`,
+-            'rgba(24, 15, 4, 0.84)',
+-            '#fbbf24'
+-          );
+-          ctx.restore();
++          if (view3.predicted) {
++            ctx.save();
++            ctx.strokeStyle = 'rgba(245, 158, 11, 0.5)';
++            ctx.lineWidth = 1;
++            ctx.setLineDash([2, 2]);
++            ctx.beginPath();
++            ctx.arc(pred.x * scale, pred.y * scale, 8.5, 0, Math.PI * 2);
++            ctx.stroke();
++            ctx.restore();
++          }
++          drawRoverMarkers(ctx, planRoverMarkers(markerInputs, scale, cssSide), scale);
+ 
+           // 13b. On-map top-right live Uplink / Route Status Pill
+           ctx.save();
+@@ -859,19 +849,37 @@ export const MapViewport: React.FC<MapViewportProps> = ({
+             >
+               <Grid3X3 className="h-3 w-3" />
+             </button>
+-            <button
+-              onClick={() => onToggleOverlay('showTruth')}
+-              title="Reveal true planet rover position (verify predictor vs ground truth)"
+-              className={`flex items-center gap-1 rounded px-1.5 py-1 font-mono text-[10px] transition-colors ${
+-                overlays.showTruth
+-                  ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-500/40'
+-                  : 'text-slate-500 hover:text-slate-300'
+-              }`}
+-            >
+-              <Eye className="h-3 w-3" />
+-              <span className="hidden xl:inline">TRUTH</span>
+-            </button>
+           </div>
++
++          {/* Rover views: Earth's knowledge, its forecast, and the debug ground truth */}
++          <div
++            className="flex items-center gap-0.5 rounded border border-slate-800 bg-[#070B12] p-0.5"
++            title="Reported = last downlink, Predicted = where a signal sent now would find the rover, Real = simulation truth (debug)"
++          >
++            {ROVER_VIEW_TABS.map((tab) => (
++              <button
++                key={tab.id}
++                onClick={() => onToggleView(tab.id)}
++                title={tab.title}
++                className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
++                  view[tab.id] ? tab.activeClass : 'text-slate-500 hover:text-slate-300'
++                }`}
++              >
++                <span className={`h-1.5 w-1.5 rounded-full ${tab.dotClass}`} />
++                <span>{tab.label}</span>
++              </button>
++            ))}
++          </div>
++
++          {/* Recall: retraces confirmed solved points back to the base station */}
++          <button
++            onClick={onReturnToBase}
++            title="Send RETURN: retrace confirmed solved points, then drive to BASE"
++            className="flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/22"
++          >
++            <Home className="h-3 w-3" />
++            <span>RETURN</span>
++          </button>
+         </div>
+       </div>
+ 
+@@ -937,7 +945,11 @@ export const MapViewport: React.FC<MapViewportProps> = ({
+             </span>
+             <span className="flex items-center gap-1">
+               <span className="inline-block h-2 w-2 rounded-full bg-amber-400" />
+-              Predicted @ RX
++              Pred @ RX
++            </span>
++            <span className="flex items-center gap-1">
++              <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
++              Real
+             </span>
+             <span className="hidden text-slate-500 sm:inline">
+               • Click map to plot • Drag WP to reroute • Right-click WP to delete
+diff --git a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/engine.ts b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/engine.ts
+index 6fa7cf5..da919a6 100755
+--- a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/engine.ts
++++ b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/engine.ts
+@@ -2,8 +2,10 @@ import {
+   cloneRoverState,
+   cloneWaypoints,
+   createInitialRoverState,
++  dropSolvedWaypoints,
+   FLAT_MAX_ENGINE_SPEED,
+   stepRoverPhysics,
++  WAYPOINT_ARRIVAL_PX,
+ } from './physics';
+ import {
+   getOneWayDelay,
+@@ -42,6 +44,8 @@ export class MissionSimulation {
+ 
+   /** Earth operator's editable waypoints (automatically transmitted on every change) */
+   plannedWaypoints: Waypoint[] = [];
++  /** Planned points the rover is confirmed to have solved; kept as map ticks and as the return path */
++  doneWaypoints: Waypoint[] = [];
+   targetMaxSpeed = FLAT_MAX_ENGINE_SPEED;
+ 
+   /** Uplink commands sent from Earth -> Planet */
+@@ -119,6 +123,7 @@ export class MissionSimulation {
+     this.lastTelemetryEmitTime = this.simTime;
+ 
+     this.plannedWaypoints = [];
++    this.doneWaypoints = [];
+     this.targetMaxSpeed = FLAT_MAX_ENGINE_SPEED;
+     this.uplinkQueue = [];
+     this.commandHistory = [];
+@@ -223,27 +228,31 @@ export class MissionSimulation {
+         arrived[i].status = 'SUPERSEDED';
+       }
+ 
+-      // Rover only receives commands if radio link is not in total blackout (or weak carrier still penetrates for narrowband CMD; let's allow CMD down to -126 dBm while video drops at -118 dBm!)
++      // The rover knows which points it already solved; Earth does not until the next downlink. Skip them
++      // so an update continues the mission instead of reversing into finished waypoints.
+       const droppedCount = this.trueRover.route.length;
++      const wanted = newest.waypoints.length;
++      const kept = dropSolvedWaypoints(this.trueRover, newest.waypoints);
++      const skipCount = wanted - kept.length;
++      const suffix = skipCount > 0 ? `, ${skipCount} already-solved pt(s) skipped` : '';
+       newest.status = 'RECEIVED';
+-      this.trueRover.route = cloneWaypoints(newest.waypoints);
++      newest.appliedAt = this.simTime;
++      this.trueRover.route = kept;
+       this.trueRover.targetMaxSpeed = newest.targetMaxSpeed;
+       this.trueRover.lastCmdId = newest.id;
+ 
+-      if (newest.waypoints.length === 0) {
+-        this.addEvent(
+-          'STOP',
+-          `Rover RX CMD #${newest.id}: HALT applied (dropped ${droppedCount} old pts).`
+-        );
++      if (kept.length === 0) {
++        const why = skipCount > 0 ? `all ${wanted} pt(s) already solved` : `dropped ${droppedCount} old pt(s)`;
++        this.addEvent('STOP', `Rover RX CMD #${newest.id}: HALT (${why}).`);
+       } else if (droppedCount > 0) {
+         this.addEvent(
+           'RX_DISCARD',
+-          `Rover RX CMD #${newest.id}: Loaded ${newest.waypoints.length} pt(s), discarded ${droppedCount} old pt(s).`
++          `Rover RX CMD #${newest.id}: Loaded ${kept.length} pt(s), discarded ${droppedCount} old pt(s)${suffix}.`
+         );
+       } else {
+         this.addEvent(
+           'RX_APPLIED',
+-          `Rover RX CMD #${newest.id}: Navigating ${newest.waypoints.length} waypoint(s).`
++          `Rover RX CMD #${newest.id}: Navigating ${kept.length} waypoint(s)${suffix}.`
+         );
+       }
+     }
+@@ -301,21 +310,76 @@ export class MissionSimulation {
+         }
+       }
+ 
+-      // Prune completed waypoints from operator's map ONLY once rover has confirmed latest command
+-      const latestSentId = this.nextCmdId - 1;
+-      if (
+-        latestSentId > 0 &&
+-        this.lastReported.lastCmdId >= latestSentId &&
+-        this.plannedWaypoints.length > 0
+-      ) {
+-        const activeIds = new Set(this.lastReported.route.map((w) => w.id));
+-        this.plannedWaypoints = this.plannedWaypoints.filter((w) => activeIds.has(w.id));
++      this.pruneConfirmedWaypoints();
++    }
++  }
++
++  /**
++   * A planned point leaves the plan only when a downlink proves it: the rover reports it as solved, the
++   * point sat on the ground before that report was emitted, and the rover has since left it. Emitting time
++   * matters — a waypoint can be solved, re-planned and solved again while two packets are in flight.
++   */
++  private pruneConfirmedWaypoints(): void {
++    if (this.plannedWaypoints.length === 0) return;
++    const reported = this.lastReported;
++    const rxAt = this.appliedAtOfLatestReceived();
++
++    const kept: Waypoint[] = [];
++
++    for (const wp of this.plannedWaypoints) {
++      const confirmed =
++        rxAt !== null &&
++        rxAt <= reported.simTime &&
++        reported.solvedWaypoints.some((s) => s.id === wp.id && s.x === wp.x && s.y === wp.y) &&
++        Math.hypot(wp.x - reported.x, wp.y - reported.y) > WAYPOINT_ARRIVAL_PX * 1.5;
++      if (confirmed) {
++        this.doneWaypoints.push(wp);
++      } else {
++        kept.push(wp);
+       }
+     }
++
++    if (kept.length !== this.plannedWaypoints.length) {
++      this.plannedWaypoints = kept;
++      this.addEvent('RX_APPLIED', `Earth confirms ${this.doneWaypoints.length} solved pt(s) on the plan.`);
++    }
++  }
++
++  /** Earth-side receive time of the newest command the reported state can reflect */
++  private appliedAtOfLatestReceived(): number | null {
++    for (const cmd of this.commandHistory) {
++      if (cmd.status === 'RECEIVED' && cmd.appliedAt !== null && cmd.id <= this.lastReported.lastCmdId) {
++        return cmd.appliedAt;
++      }
++    }
++    return null;
+   }
+ 
+   // --- Operator Interactive Commands (Automatic Send!) ---
+ 
++  /**
++   * Recall to the base station by retracing confirmed ground. The reversed trail is sent with fresh ids:
++   * the old points are in `solvedWaypoints`, so the rover would skip them and drive straight home.
++   */
++  commandRoverHome(): void {
++    const home = this.map.baseStation;
++    const reversed = cloneWaypoints(this.doneWaypoints).reverse();
++    const route: Waypoint[] = [];
++    for (let i = reversed.length - 1; i >= 0; i--) {
++      route.push({ id: this.nextWaypointId++, x: reversed[i].x, y: reversed[i].y });
++    }
++    route.push({ id: this.nextWaypointId++, x: Math.round(home.x), y: Math.round(home.y) });
++
++    if (route.length === 1) {
++      this.setDirectDestination(route[0].x, route[0].y);
++      return;
++    }
++    this.plannedWaypoints = route;
++    this.transmitRouteCommand(
++      `RETURN via ${route.length - 1} solved pt(s) -> BASE (${Math.round(home.x)}, ${Math.round(home.y)})`
++    );
++  }
++
+   /** Set a single direct destination (replaces planned route and auto-sends) */
+   setDirectDestination(x: number, y: number): void {
+     const cx = Math.max(6, Math.min(505, x));
+@@ -388,6 +452,7 @@ export class MissionSimulation {
+       waypoints: cloneWaypoints(this.plannedWaypoints),
+       targetMaxSpeed: this.targetMaxSpeed,
+       status: 'IN_FLIGHT',
++      appliedAt: null,
+       label,
+     };
+ 
+@@ -445,10 +510,11 @@ export class MissionSimulation {
+       const dt = Math.min(PREDICTOR_DT, remaining);
+       const nextT = simState.simTime + dt;
+ 
+-      // Apply any in-flight command whose arrival time falls within this step
++      // Apply any in-flight command whose arrival time falls within this step, skipping solved points so
++      // the forecast follows the same route the rover will actually drive
+       while (cmdCursor < relevantCmds.length && relevantCmds[cmdCursor].arriveAt <= nextT + 1e-4) {
+         const cmd = relevantCmds[cmdCursor++];
+-        simState.route = cloneWaypoints(cmd.waypoints);
++        simState.route = dropSolvedWaypoints(simState, cmd.waypoints);
+         simState.targetMaxSpeed = cmd.targetMaxSpeed;
+         simState.lastCmdId = cmd.id;
+       }
+diff --git a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/physics.ts b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/physics.ts
+index b0ceb79..126830e 100755
+--- a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/physics.ts
++++ b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/physics.ts
+@@ -40,6 +40,36 @@ export function cloneRoverState(s: RoverState): RoverState {
+   };
+ }
+ 
++/** Points are append-only; keep a long history because RETURN retraces it */
++const MAX_SOLVED_POINTS = 512;
++/** A commanded point this close to the solved one is the same goal, not a new destination */
++const SOLVED_MATCH_PX = 2.5;
++
++function markSolved(state: RoverState, wp: Waypoint): void {
++  state.solvedWaypoints = [...state.solvedWaypoints, { id: wp.id, x: wp.x, y: wp.y }];
++  if (state.solvedWaypoints.length > MAX_SOLVED_POINTS) {
++    state.solvedWaypoints = state.solvedWaypoints.slice(-MAX_SOLVED_POINTS);
++  }
++}
++
++function wasSolved(state: RoverState, wp: Waypoint): boolean {
++  for (const s of state.solvedWaypoints) {
++    if (s.id === wp.id && Math.hypot(s.x - wp.x, s.y - wp.y) <= SOLVED_MATCH_PX) return true;
++  }
++  return false;
++}
++
++/**
++ * Drops waypoints this rover already solved. Earth's plan keeps points until the downlink confirms them,
++ * so without this every command re-sends the last few solved points and the rover reverses into them.
++ * Matching is by id plus position: dragging a solved point elsewhere makes it a new destination.
++ * The active segment (route[0]) is unsolved by definition, so it survives and the rover keeps rolling.
++ */
++export function dropSolvedWaypoints(state: RoverState, route: Waypoint[]): Waypoint[] {
++  if (state.solvedWaypoints.length === 0) return cloneWaypoints(route);
++  return route.filter((wp) => !wasSolved(state, wp)).map((wp) => ({ id: wp.id, x: wp.x, y: wp.y }));
++}
++
+ export function createInitialRoverState(map: PlanetaryMap, initialTime: number): RoverState {
+   const { x, y } = map.spawnPos;
+   const elev = map.getElevation(x, y);
+@@ -90,6 +120,7 @@ export function createInitialRoverState(map: PlanetaryMap, initialTime: number):
+     driveState: 'STOPPED',
+     targetMaxSpeed: FLAT_MAX_ENGINE_SPEED,
+     route: [],
++    solvedWaypoints: [],
+     lastCmdId: 0,
+     measuredSignalDbm: trueDbm,
+     predictedSignalDbm: predDbm,
+@@ -143,18 +174,21 @@ export function stepRoverPhysics(
+   let hx = Math.cos(next.heading);
+   let hy = Math.sin(next.heading);
+ 
+-  // Advance route waypoints when reached
++  // Advance route waypoints when reached. A reached waypoint is solved for good: the route copy is
++  // replaced by a slice so clones made before this step keep their own list.
+   while (next.route.length > 0) {
+     const wp = next.route[0];
+     const dist = Math.hypot(wp.x - next.x, wp.y - next.y);
+     const isFinal = next.route.length === 1;
+     if (isFinal) {
+       if (dist <= FINAL_STOP_PX && next.speed < 0.08) {
+-        next.route.shift();
++        markSolved(next, wp);
++        next.route = next.route.slice(1);
+       }
+       break;
+     } else if (dist <= WAYPOINT_ARRIVAL_PX) {
+-      next.route.shift();
++      markSolved(next, wp);
++      next.route = next.route.slice(1);
+     } else {
+       break;
+     }
+diff --git a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/roverMarkers.ts b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/roverMarkers.ts
+new file mode 100644
+index 0000000..535ceec
+--- /dev/null
++++ b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/roverMarkers.ts
+@@ -0,0 +1,243 @@
++// owns: rover marker geometry, collision collapse and pill placement for the 3 map views
++// edit for: marker shapes, colours, collapse distance, label placement
++
++export type RoverMarkerKind = 'reported' | 'predicted' | 'truth';
++
++export interface RoverMarkerInput {
++	kind: RoverMarkerKind;
++	/** Map coordinates [0..511] */
++	x: number;
++	y: number;
++	heading: number;
++	/** Pill text without the collapse suffix */
++	label: string;
++	/** Over safe speed: the reported marker reads as a warning instead of nominal */
++	alert?: boolean;
++}
++
++export interface RoverMarkerDraw {
++	kind: RoverMarkerKind;
++	x: number;
++	y: number;
++	heading: number;
++	label: string;
++	/** Pill box in css px; text is drawn inside it */
++	labelX: number;
++	labelY: number;
++	labelW: number;
++	labelBg: string;
++	alert: boolean;
++	/** True when a higher-priority marker owns this position: a colour dot, no pill */
++	dot: boolean;
++	/** Kinds that collapsed onto this marker; spelled out in its pill as `=PRD` / `=REAL` */
++	collapsed: RoverMarkerKind[];
++}
++
++/** Below this screen separation two markers read as one position */
++const COLLAPSE_PX = 9;
++const TRI_LOCAL_X = 4.5;
++const TRI_HALF_SPAN = 3.8;
++const PILL_H = 12;
++const PILL_CHAR_W = 5.4;
++const MAX_MARKERS = 3;
++
++/** Input order is priority: reported > predicted > truth. Later ones collapse onto earlier ones. */
++const SHORT_CODE: Record<RoverMarkerKind, string> = { reported: 'RPT', predicted: 'PRD', truth: 'REAL' };
++
++interface Style {
++	fill: string;
++	stroke: string;
++	dashed: boolean;
++	pillBg: string;
++	pillFg: string;
++}
++
++const STYLES: Record<RoverMarkerKind | 'reportedAlert', Style> = {
++	reported: { fill: '#38bdf8', stroke: '#38bdf8', dashed: false, pillBg: 'rgba(7, 15, 28, 0.86)', pillFg: '#7dd3fc' },
++	predicted: { fill: 'rgba(245, 158, 11, 0.35)', stroke: '#fbbf24', dashed: true, pillBg: 'rgba(24, 15, 4, 0.86)', pillFg: '#fbbf24' },
++	truth: { fill: 'none', stroke: '#34d399', dashed: false, pillBg: 'rgba(4, 22, 16, 0.86)', pillFg: '#6ee7b7' },
++	reportedAlert: { fill: '#f43f5e', stroke: '#f43f5e', dashed: false, pillBg: 'rgba(28, 6, 12, 0.88)', pillFg: '#fda4af' },
++};
++
++function styleFor(marker: RoverMarkerDraw): Style {
++	return marker.kind === 'reported' && marker.alert ? STYLES.reportedAlert : STYLES[marker.kind];
++}
++
++interface Rect {
++	x: number;
++	y: number;
++	w: number;
++	h: number;
++}
++
++// Scratch: this runs every frame, so nothing is allocated after setup
++const slots: RoverMarkerDraw[] = [];
++for (let i = 0; i < MAX_MARKERS; i++) {
++	slots.push({
++		kind: 'reported', x: 0, y: 0, heading: 0, label: '', labelX: 0, labelY: 0, labelW: 0,
++		labelBg: '', alert: false, dot: false, collapsed: [],
++	});
++}
++const taken: Rect[] = [];
++for (let i = 0; i < MAX_MARKERS; i++) taken.push({ x: 0, y: 0, w: 0, h: 0 });
++
++function overlaps(a: Rect, b: Rect): boolean {
++	return a.x < b.x + b.w + 2 && b.x < a.x + a.w + 2 && a.y < b.y + b.h + 2 && b.y < a.y + a.h + 2;
++}
++
++function clampRect(r: Rect, cssSide: number): void {
++	r.x = Math.max(4, Math.min(cssSide - r.w - 4, r.x));
++	r.y = Math.max(12, Math.min(cssSide - r.h - 4, r.y));
++}
++
++/** Pill spots in preference order: right-above, below, left-above, then a stack in the top-left corner */
++function placePill(slot: number, r: Rect, sx: number, sy: number): void {
++	if (slot === 0) {
++		r.x = sx + 9;
++		r.y = sy - 5;
++	} else if (slot === 1) {
++		r.x = sx - r.w * 0.5;
++		r.y = sy + 12;
++	} else if (slot === 2) {
++		r.x = sx - r.w - 9;
++		r.y = sy - 5;
++	} else {
++		r.x = 6;
++		r.y = 26 + (slot - 3) * (PILL_H + 3);
++	}
++}
++
++/**
++ * Decides, per frame, which rovers get a triangle and where each pill goes. A marker that lands on a
++ * higher-priority one collapses to a colour dot and hands its suffix to that pill, so "co-located" is
++ * stated on screen instead of the extra marker disappearing silently.
++ */
++export function planRoverMarkers(
++	markers: RoverMarkerInput[],
++	scale: number,
++	cssSide: number
++): RoverMarkerDraw[] {
++	const kept: RoverMarkerDraw[] = [];
++	const dots: RoverMarkerDraw[] = [];
++	let takenCount = 0;
++
++	for (let i = 0; i < markers.length; i++) {
++		const m = markers[i];
++		const sx = m.x * scale;
++		const sy = m.y * scale;
++		const owner = kept.find((k) => Math.hypot(k.x * scale - sx, k.y * scale - sy) < COLLAPSE_PX);
++
++		if (owner) {
++			owner.collapsed.push(m.kind);
++			const dot = slots[kept.length + dots.length];
++			dot.kind = m.kind;
++			dot.x = m.x;
++			dot.y = m.y;
++			dot.dot = true;
++			dots.push(dot);
++			continue;
++		}
++
++		const slot = slots[kept.length + dots.length];
++		slot.kind = m.kind;
++		slot.x = m.x;
++		slot.y = m.y;
++		slot.heading = m.heading;
++		slot.label = m.label;
++		slot.alert = m.alert === true;
++		slot.dot = false;
++		slot.collapsed.length = 0;
++		kept.push(slot);
++	}
++
++	for (const k of kept) {
++		let text = k.label;
++		for (const kind of k.collapsed) text += ` =${SHORT_CODE[kind]}`;
++		const sx = k.x * scale;
++		const sy = k.y * scale;
++		const rect = taken[takenCount];
++		rect.w = text.length * PILL_CHAR_W + 8;
++		rect.h = PILL_H;
++
++		// First free spot wins; corners are the fallback so pills never cover each other
++		for (let attempt = 0; attempt < 8; attempt++) {
++			placePill(attempt, rect, sx, sy);
++			clampRect(rect, cssSide);
++			let collides = false;
++			for (let t = 0; t < takenCount; t++) {
++				if (overlaps(taken[t], rect)) {
++					collides = true;
++					break;
++				}
++			}
++			if (!collides) break;
++		}
++		takenCount++;
++
++		k.label = text;
++		k.labelW = rect.w;
++		k.labelBg = styleFor(k).pillBg;
++		k.labelX = rect.x;
++		k.labelY = rect.y;
++	}
++
++	// Truth first, then the forecast, then Earth's certainty on top
++	return [...kept, ...dots].sort((a, b) => PAINT_ORDER[a.kind] - PAINT_ORDER[b.kind]);
++}
++
++const PAINT_ORDER: Record<RoverMarkerKind, number> = { truth: 0, predicted: 1, reported: 2 };
++
++export function drawRoverMarkers(ctx: CanvasRenderingContext2D, plan: RoverMarkerDraw[], scale: number): void {
++	for (const m of plan) {
++		const sx = m.x * scale;
++		const sy = m.y * scale;
++		const style = styleFor(m);
++
++		if (m.dot) {
++			ctx.beginPath();
++			ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
++			ctx.fillStyle = 'rgba(7, 10, 16, 0.9)';
++			ctx.fill();
++			ctx.beginPath();
++			ctx.arc(sx, sy, 2.1, 0, Math.PI * 2);
++			ctx.fillStyle = style.stroke;
++			ctx.fill();
++			continue;
++		}
++
++		ctx.save();
++		ctx.translate(sx, sy);
++		ctx.rotate(m.heading);
++		ctx.beginPath();
++		ctx.moveTo(TRI_LOCAL_X, 0);
++		ctx.lineTo(-TRI_LOCAL_X, -TRI_HALF_SPAN);
++		ctx.lineTo(-TRI_LOCAL_X * 0.6, 0);
++		ctx.lineTo(-TRI_LOCAL_X, TRI_HALF_SPAN);
++		ctx.closePath();
++		// Dark halo keeps a solid marker readable over bright regolith
++		ctx.lineWidth = 3;
++		ctx.strokeStyle = 'rgba(4, 7, 12, 0.8)';
++		ctx.stroke();
++		if (style.fill !== 'none') {
++			ctx.fillStyle = style.fill;
++			ctx.fill();
++		}
++		ctx.lineWidth = 1.25;
++		if (style.dashed) ctx.setLineDash([2, 1.5]);
++		ctx.strokeStyle = style.stroke;
++		ctx.stroke();
++		ctx.restore();
++	}
++
++	ctx.save();
++	ctx.font = '600 9px "JetBrains Mono", monospace';
++	ctx.textBaseline = 'middle';
++	for (const m of plan) {
++		if (m.dot) continue;
++		ctx.fillStyle = m.labelBg;
++		ctx.fillRect(m.labelX, m.labelY, m.labelW, PILL_H);
++		ctx.fillStyle = styleFor(m).pillFg;
++		ctx.fillText(m.label, m.labelX + 4, m.labelY + PILL_H * 0.55);
++	}
++	ctx.restore();
++}
+diff --git a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/types.ts b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/types.ts
+index 1f7762c..c8ccc29 100755
+--- a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/types.ts
++++ b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/src/sim/types.ts
+@@ -76,6 +76,12 @@ export interface RoverState {
+   targetMaxSpeed: number;
+   /** Active waypoints currently loaded on rover */
+   route: Waypoint[];
++  /**
++   * Points the rover already drove through, with where it actually solved them. Append-only and
++   * copy-on-write, so a clone may share the array with its source. A command that still lists one must
++   * skip it, never re-drive it — unless the operator dragged that point somewhere new, which is a new goal.
++   */
++  solvedWaypoints: Waypoint[];
+   /** ID of most recently executed command */
+   lastCmdId: number;
+   /** Measured radio signal strength at rover (dBm) */
+@@ -104,6 +110,8 @@ export interface CommandPacket {
+   targetMaxSpeed: number;
+   /** Status for UI tracking */
+   status: 'IN_FLIGHT' | 'RECEIVED' | 'SUPERSEDED';
++  /** Earth simTime when rover received this command (null while in flight) */
++  appliedAt: number | null;
+   /** Human summary */
+   label: string;
+ }
+@@ -155,10 +163,16 @@ export interface MapOverlays {
+   obstaclesTint: boolean;
+   rfRings: boolean;
+   losRay: boolean;
+-  showTruth: boolean;
+   grid: boolean;
+ }
+ 
++/** Which rover markers the map draws: Earth's knowledge, its forecast, and the debug ground truth */
++export interface RoverViewToggles {
++  reported: boolean;
++  predicted: boolean;
++  truth: boolean;
++}
++
+ export interface TerrainProbe {
+   x: number;
+   y: number;
+diff --git a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/vite.config.ts b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/vite.config.ts
+index 1f06afd..fcfe951 100755
+--- a/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/vite.config.ts
++++ b/prototype/planetary-rover-latency-simulator/gemini-4-neon-xh-TypeScript/vite.config.ts
+@@ -11,6 +11,8 @@ const __dirname = path.dirname(__filename);
+ // https://vite.dev/config/
+ export default defineConfig({
+   plugins: [react(), tailwindcss(), viteSingleFile()],
++  // sandbox preview serves the app from a generated host; allow it and any other preview origin
++  server: { allowedHosts: true },
+   resolve: {
+     alias: {
+       "@": path.resolve(__dirname, "src"),
