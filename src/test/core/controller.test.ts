@@ -1245,6 +1245,9 @@ describe('controller - apply patch automatically', () => {
 		try {
 			const patchPath = `${repo.root}/already.patch`;
 			fs.writeFileSync(patchPath, await repo.gitOk(['format-patch', '-1', '--stdout', sideSha]), 'utf8');
+			// Land the change on HEAD so it really is "already applied" on this
+			// line (the check is scoped to HEAD, not to the whole graph).
+			await repo.gitOk(['merge', '--quiet', '--no-edit', 'side']);
 			const before = await repo.sha('HEAD');
 			const ui = new FakeUI({ files: [patchPath] });
 			await new Controller({ ui, settings: { ...DEFAULT_SETTINGS, patchApplyMode: 'apply' }, exec: repo.exec }).applyPatchAutomatically(repo.dir);
@@ -1259,11 +1262,14 @@ describe('controller - apply patch automatically', () => {
 		}
 	});
 
-	it('falls back to the file dialog when the remembered patch is already in the graph', async () => {
+	it('falls back to the file dialog when the remembered patch is already on the current branch', async () => {
 		const { repo, sideSha } = await withSideBranch();
 		try {
 			const patchPath = `${repo.root}/already.patch`;
 			fs.writeFileSync(patchPath, await repo.gitOk(['format-patch', '-1', '--stdout', sideSha]), 'utf8');
+			// Land the change on HEAD so it really is "already applied" on this
+			// line (the check is scoped to HEAD, not to the whole graph).
+			await repo.gitOk(['merge', '--quiet', '--no-edit', 'side']);
 			const remembered = patchMemory(patchPath);
 			// The dialog is cancelled: nothing may be applied a second time.
 			const ui = new FakeUI({ files: [undefined] });
@@ -1274,6 +1280,32 @@ describe('controller - apply patch automatically', () => {
 			assert.match(ui.allLogs(), /Opening the file dialog instead/);
 			assert.equal(await repo.hasBranch('geco/side-change'), false, 'the patch was not applied again');
 			assert.equal(ui.messages.length, 0, 'cancelling the fallback dialog is not an error');
+		} finally {
+			repo.cleanup();
+		}
+	});
+
+	it('applies a plain-diff patch when the same change exists only on another branch', async () => {
+		const { repo, sideSha, baseSha } = await withSideBranch();
+		try {
+			// A plain diff carries no commit SHA, so only the patch-id check can
+			// match - and that match must be scoped to HEAD, not the whole graph.
+			const patchPath = `${repo.root}/side.diff`;
+			fs.writeFileSync(patchPath, `${await repo.gitOk(['diff', `${baseSha}..${sideSha}`])}\n`, 'utf8');
+			assert.doesNotMatch(fs.readFileSync(patchPath, 'utf8'), /^From /m, 'sanity: plain diff, not a mailbox patch');
+
+			const ui = new FakeUI({ files: [patchPath] });
+			await new Controller({ ui, settings: { ...DEFAULT_SETTINGS, patchApplyMode: 'apply' }, exec: repo.exec, lastPatchFile: patchMemory().memory })
+				.applyPatchAutomatically(repo.dir);
+
+			assert.equal(ui.messages.filter((m) => /already applied/i.test(m.message)).length, 0, ui.transcript);
+			assert.match(ui.askCalls[0]?.message ?? '', /Patch applied at/, ui.transcript);
+			// The change is not on HEAD/main, so refusing would be wrong; it must
+			// have been applied (at HEAD or on a new branch/worktree).
+			const onHead = fs.existsSync(`${repo.dir}/side.txt`);
+			const branches = await repo.branches();
+			const onNewBranch = branches.some((b) => b.startsWith('geco/'));
+			assert.equal(onHead || onNewBranch, true, `expected the patch to be applied; branches=${branches.join(', ')} transcript=${ui.transcript}`);
 		} finally {
 			repo.cleanup();
 		}
@@ -1316,13 +1348,13 @@ describe('controller - apply patch automatically', () => {
 			const sideSha = await repo.commit('side b change', { 'b.txt': 'side b\n' });
 			const patchPath = `${repo.root}/side-b.patch`;
 			fs.writeFileSync(patchPath, await repo.gitOk(['format-patch', '-1', '--stdout', sideSha]), 'utf8');
-			await repo.checkout('main');
-			// Without this the patch is (correctly) "already in the graph".
-			await repo.gitOk(['branch', '--quiet', '-D', 'side']);
+		await repo.checkout('main');
+		// The source commit still exists on `side` but NOT on HEAD (main) - the
+		// "already applied" check must not block applying the same change here.
 
-			const ui = new FakeUI({ files: [patchPath] });
-			await new Controller({ ui, settings: { ...DEFAULT_SETTINGS, patchApplyMode: 'apply' }, exec: repo.exec, lastPatchFile: patchMemory().memory })
-				.applyPatchAutomatically(repo.dir);
+		const ui = new FakeUI({ files: [patchPath] });
+		await new Controller({ ui, settings: { ...DEFAULT_SETTINGS, patchApplyMode: 'apply' }, exec: repo.exec, lastPatchFile: patchMemory().memory })
+			.applyPatchAutomatically(repo.dir);
 
 			assert.equal(await repo.hasBranch('geco/side-b-change'), true, (await repo.branches()).join(', '));
 			assert.equal(await repo.sha('geco/side-b-change'), shas.v02, 'the branch sits at the proper base, with no commit on top');

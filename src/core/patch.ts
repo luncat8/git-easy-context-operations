@@ -751,26 +751,33 @@ async function installRecoveredBinaryFiles(git: Git, files: readonly RecoveredBi
 }
 
 /**
- * Is this patch already in the repository graph? Returns *why* when it is
- * (a sentence for the log / notification), `undefined` when it looks new.
+ * Is this patch already applied on the current branch? Returns *why* when it
+ * is (a sentence for the log / notification), `undefined` when it looks new.
+ *
+ * The check is scoped to commits reachable from HEAD - not the whole graph
+ * (`--all`). The same change may legitimately exist on another branch (or a
+ * forked line that was never merged here) while still needing to be applied on
+ * this one; treating "exists somewhere in the repo" as "already applied" would
+ * block that case. "Reachable from HEAD" is the question that matters: would
+ * applying this patch here duplicate work that is already on this line?
  *
  * Three proofs, strongest first - any one is enough:
  *
- *  1. **the commit itself is reachable**: a mailbox patch names the commit it
- *     was made from (`From <sha> ...`); when a branch, a tag or HEAD already
- *     contains that sha, the change is in the graph by definition;
+ *  1. **the commit itself is on HEAD**: a mailbox patch names the commit it
+ *     was made from (`From <sha> ...`); when that sha is an ancestor of HEAD,
+ *     the change is already on this line by definition;
  *  2. **patch equivalence**: `git patch-id` hashes the change while ignoring
  *     parent, author, date and message, so the same edit committed twice
  *     under different hashes still matches. Every commit of the patch must
- *     have a counterpart in the graph - a half-applied series is not
- *     "already applied", it is work still to do;
+ *     have a counterpart on HEAD - a half-applied series is not "already
+ *     applied", it is work still to do;
  *  3. (left to the caller) `git apply` / `git am` failing on the change is
  *     also treated as "not usable" by the automatic flow - this function is
  *     the cheap, explainable pre-check, not the only guard.
  *
- * Only the newest `maxCommits` commits of `--all` are patch-id compared:
- * the graph can be huge, and a patch whose twin is older than that is
- * re-checked by the apply itself.
+ * Only the newest `maxCommits` commits reachable from HEAD are patch-id
+ * compared: the history can be long, and a patch whose twin is older than
+ * that is re-checked by the apply itself.
  */
 export async function patchAlreadyAppliedReason(
 	ctx: RepoContext,
@@ -784,14 +791,8 @@ export async function patchAlreadyAppliedReason(
 
 	if (parsed.commitSha) {
 		const sha = await git.tryRun(['rev-parse', '--verify', '--quiet', `${parsed.commitSha}^{commit}`]);
-		if (sha) {
-			const branches = await git.branchesContaining(sha);
-			const tags = await git.tagsContaining(sha);
-			const onHead = await git.isAncestor(sha, 'HEAD');
-			const where = branches[0] ?? tags[0] ?? (onHead ? 'HEAD' : undefined);
-			if (where) {
-				return `commit ${shorten(sha)}${parsed.subject ? ` ("${parsed.subject}")` : ''} is already in the graph on ${where}`;
-			}
+		if (sha && await git.isAncestor(sha, 'HEAD')) {
+			return `commit ${shorten(sha)}${parsed.subject ? ` ("${parsed.subject}")` : ''} is already on the current branch`;
 		}
 	}
 
@@ -800,8 +801,10 @@ export async function patchAlreadyAppliedReason(
 		return undefined;
 	}
 	const limit = Math.max(1, options.maxCommits ?? 200);
-	const commits = await git.revList(['--all', `--max-count=${limit}`]);
-	// Two git processes for the whole graph slice (`git show` + `git
+	// Only commits reachable from HEAD: the same change may legitimately exist
+	// on another branch while still needing to be applied on this one.
+	const commits = await git.revList(['HEAD', `--max-count=${limit}`]);
+	// Two git processes for the whole HEAD history slice (`git show` + `git
 	// patch-id`) instead of two *per commit*: the per-commit loop spawned up
 	// to 400 processes for the default 200 commits on every click.
 	const idsBySha = await git.patchIdsOfCommits(commits);
@@ -816,8 +819,8 @@ export async function patchAlreadyAppliedReason(
 	if (matched.size === incoming.length) {
 		const first = matched.get(incoming[0]!)!;
 		return incoming.length === 1
-			? `the same change is already in the graph as commit ${shorten(first)} (same patch-id)`
-			: `all ${incoming.length} commits of this patch series are already in the graph (same patch-ids, e.g. ${shorten(first)})`;
+			? `the same change is already on the current branch as commit ${shorten(first)} (same patch-id)`
+			: `all ${incoming.length} commits of this patch series are already on the current branch (same patch-ids, e.g. ${shorten(first)})`;
 	}
 	return undefined;
 }

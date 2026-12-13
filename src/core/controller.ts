@@ -1804,8 +1804,8 @@ export class Controller {
 					await this.applyPatchFileAutomatically(ctx, cwd, remembered);
 					return;
 				} catch (error) {
-					// Any reason at all - missing file, garbage, already in
-					// the graph, no fitting base, a conflicting apply - means
+					// Any reason at all - missing file, garbage, already on the
+					// current branch, no fitting base, a conflicting apply - means
 					// "ask for a (different) file", never a dead end. The
 					// failed attempt changed nothing: a new-branch/worktree
 					// apply rolls its own creations back, and the checks

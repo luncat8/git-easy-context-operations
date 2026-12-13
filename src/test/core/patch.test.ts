@@ -542,13 +542,29 @@ describe('findProperBase', () => {
 });
 
 describe('patchAlreadyAppliedReason', () => {
-	test('the commit a mailbox patch came from is already in the graph', async () => {
+	test('the commit a mailbox patch came from is already on the current branch', async () => {
 		const { repo, p1 } = await scenario();
+		// Land the commit on HEAD so it is genuinely on the current line.
+		// (merge -s ours makes p1 reachable from HEAD without conflicting with
+		// main's own change to the same file.)
+		await repo.gitOk(['merge', '-s', 'ours', '--quiet', '--no-edit', 'feature']);
 		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1 });
 
 		const reason = await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch));
 
-		assert.match(reason ?? '', /already in the graph on feature/);
+		assert.match(reason ?? '', /already on the current branch/);
+		assert.match(reason ?? '', new RegExp(p1.slice(0, 7)));
+	});
+
+	test('a mailbox patch whose commit exists only on another branch is NOT flagged', async () => {
+		const { repo, p1 } = await scenario();
+		// p1 is on `feature`, not on `main` (HEAD) - the change is not on this
+		// line and may still need to be applied here.
+		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1 });
+
+		const reason = await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch));
+
+		assert.equal(reason, undefined);
 	});
 
 	test('the same change under a different commit hash is recognised by patch-id', async () => {
@@ -562,6 +578,21 @@ describe('patchAlreadyAppliedReason', () => {
 		const reason = await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch));
 
 		assert.match(reason ?? '', /same patch-id/);
+	});
+
+
+	test('the same change on another branch (different commit) is NOT flagged when not on HEAD', async () => {
+		const repo = await temp();
+		await repo.commit('base', { 'f.txt': 'one\n' });
+		await repo.checkout('side', { create: true });
+		await repo.commit('the change', { 'f.txt': 'two\n' });
+		await repo.checkout('main');
+		// The side commit has the same diff but is not reachable from HEAD.
+		const patch = await repo.gitOk(['diff', 'HEAD', 'side']);
+
+		const reason = await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch));
+
+		assert.equal(reason, undefined);
 	});
 
 	test('a patch that fits but was never applied is not flagged', async () => {
