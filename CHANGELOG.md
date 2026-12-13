@@ -4,6 +4,24 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
+## 0.4.47
+
+### Fixed
+
+- **Auto-apply no longer creates a second branch for a patch it already
+  applied.** Sitting on `main`, pressing *Apply Patch Automatically* with a
+  patch whose proper base is an older commit creates `geco/...` there;
+  pressing it again from `main` used to create `geco/...-2`, then `-3`, with
+  the same change each time. The already-applied check only ever probed
+  HEAD (and the live checkout), which does not hold the patch in that
+  situation. It now also probes the branches auto-apply itself creates
+  (`geco/*`) - and the worktrees checked out on them, for an uncommitted
+  apply - and reports the patch as already applied on that branch instead
+  of duplicating it. A patch that merely exists on the user's own side
+  branch (the branch it was exported from) still applies, and a derived
+  branch name that is taken by a branch *without* the patch still gets the
+  free `-2` variant.
+
 ## 0.4.46
 
 ### Fixed

@@ -1444,6 +1444,45 @@ describe('controller - apply patch automatically', () => {
 		}
 	});
 
+	it('tells the user a patch is already applied instead of creating a second branch for it', async () => {
+		const { repo, shas } = await createLinearRepo();
+		try {
+			await repo.gitOk(['checkout', '--quiet', '-b', 'side', shas.v02]);
+			const sideSha = await repo.commit('side b change', { 'b.txt': 'side b\n' });
+			const patchPath = `${repo.root}/side-b.patch`;
+			fs.writeFileSync(patchPath, await repo.gitOk(['format-patch', '-1', '--stdout', sideSha]), 'utf8');
+			await repo.checkout('main');
+			await repo.commit('conflicting change', { 'b.txt': 'main b\n' });
+
+			// First click: the proper base is v02, not the main tip, so a
+			// branch is created there and checked out. The default `am` mode
+			// commits the mailbox patch there, so the checkout is clean and
+			// the user can go back to main.
+			const firstUi = new FakeUI({ files: [patchPath] });
+			await new Controller({ ui: firstUi, settings: { ...DEFAULT_SETTINGS }, exec: repo.exec, lastPatchFile: patchMemory().memory })
+				.applyPatchAutomatically(repo.dir);
+			assert.equal(await repo.hasBranch('geco/side-b-change'), true, (await repo.branches()).join(', '));
+			const branchesAfterFirst = await repo.branches();
+
+			// Back on main, the same file is picked again. Main does not hold
+			// the patch, so the HEAD check cannot see it - but the branch the
+			// first click created does, and no `geco/side-b-change-2` may
+			// appear.
+			await repo.checkout('main');
+			const secondUi = new FakeUI({ files: [patchPath] });
+			await new Controller({ ui: secondUi, settings: { ...DEFAULT_SETTINGS }, exec: repo.exec, lastPatchFile: patchMemory().memory })
+				.applyPatchAutomatically(repo.dir);
+
+			assert.equal(secondUi.messages.length, 1, secondUi.transcript);
+			assert.equal(secondUi.messages[0]!.kind, 'info');
+			assert.match(secondUi.messages[0]!.message, /already applied on branch "geco\/side-b-change"/, secondUi.transcript);
+			assert.deepEqual(await repo.branches(), branchesAfterFirst, 'no duplicate branch was created');
+			assert.equal(await repo.gitOk(['rev-parse', '--abbrev-ref', 'HEAD']), 'main');
+		} finally {
+			repo.cleanup();
+		}
+	});
+
 	it('reports a dialog-picked file that is not a patch, and remembers nothing', async () => {
 		const { repo } = await createLinearRepo();
 		try {

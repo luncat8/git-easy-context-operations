@@ -592,6 +592,82 @@ describe('automatic patch placement', () => {
 		assert.equal(repo.read('.gitignore'), 'node_modules/\n.vscode/\ndist/\n');
 	});
 
+	for (const kind of ['mailbox', 'diff']) {
+		test(`a second auto-apply from main does not duplicate a ${kind} patch already on the branch the first one created`, async () => {
+			const { repo, p1 } = await scenario();
+			const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1, mailbox: kind === 'mailbox' });
+
+			const first = await applyPatch(repo.ctx, {
+				patch, sourceCommit: p1, targetBranch: 'main', destination: 'newBranch', commit: true, applyAtHeadWithoutBranch: true,
+			});
+			assert.equal(first.destination, 'newBranch');
+			assert.ok(first.branch?.startsWith('geco/'), first.branch);
+			const branchesAfterFirst = await repo.branches();
+
+			// The user is back on main and presses "Apply Patch Automatically"
+			// again with the same file. HEAD (main) does not hold the patch -
+			// the branch the first run created does - so the HEAD reverse
+			// probe cannot see it. The run must say the patch is already in
+			// the repository instead of creating `...-2`, then `...-3`.
+			await repo.checkout('main');
+			const error = await expectCode(
+				() => applyPatch(repo.ctx, {
+					patch, sourceCommit: p1, targetBranch: 'main', destination: 'newBranch', commit: true, applyAtHeadWithoutBranch: true,
+				}),
+				'already-applied',
+			);
+			assert.match(error.userMessage, new RegExp(`already applied on branch "${first.branch}"`));
+			assert.deepEqual(await repo.branches(), branchesAfterFirst, 'no duplicate branch was created');
+			assert.equal(await repo.gitOk(['rev-parse', '--abbrev-ref', 'HEAD']), 'main');
+			assert.deepEqual(await repo.statusLines(), []);
+		});
+	}
+
+	test('a second auto-apply into a worktree does not duplicate the branch or the worktree', async () => {
+		const { repo, p1 } = await scenario();
+		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1 });
+
+		const first = await applyPatch(repo.ctx, {
+			patch, sourceCommit: p1, targetBranch: 'main', destination: 'worktree', applyAtHeadWithoutBranch: true,
+		});
+		assert.equal(first.destination, 'worktree');
+		const branchesAfterFirst = await repo.branches();
+		const worktreesAfterFirst = (await repo.worktrees()).length;
+
+		const error = await expectCode(
+			() => applyPatch(repo.ctx, {
+				patch, sourceCommit: p1, targetBranch: 'main', destination: 'worktree', applyAtHeadWithoutBranch: true,
+			}),
+			'already-applied',
+		);
+		assert.match(error.userMessage, /already applied on branch/);
+		assert.deepEqual(await repo.branches(), branchesAfterFirst, 'no duplicate branch was created');
+		assert.equal((await repo.worktrees()).length, worktreesAfterFirst, 'no duplicate worktree was created');
+		assert.equal(await repo.gitOk(['rev-parse', '--abbrev-ref', 'HEAD']), 'main', 'the user never left main');
+	});
+
+	test('an uncommitted patch in a previous worktree is reported, not applied again', async () => {
+		const { repo, p1 } = await scenario();
+		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1, mailbox: false });
+
+		const first = await applyPatch(repo.ctx, {
+			patch, sourceCommit: p1, targetBranch: 'main', destination: 'worktree', commit: false, applyAtHeadWithoutBranch: true,
+		});
+		assert.equal(first.destination, 'worktree');
+		assert.equal(first.committed, false, 'the branch tip is still the base - the patch lives only in the worktree');
+		const branchesAfterFirst = await repo.branches();
+
+		const error = await expectCode(
+			() => applyPatch(repo.ctx, {
+				patch, sourceCommit: p1, targetBranch: 'main', destination: 'worktree', commit: false, applyAtHeadWithoutBranch: true,
+			}),
+			'already-applied',
+		);
+		assert.match(error.userMessage, /already applied in the worktree/);
+		assert.deepEqual(await repo.branches(), branchesAfterFirst, 'no duplicate branch was created');
+		assert.equal((await repo.worktrees()).length, 2, 'no duplicate worktree was created');
+	});
+
 	for (const where of ['index', 'worktree'] as const) {
 		test(`the same change already sitting uncommitted in the ${where} is reported, not re-applied`, async () => {
 			const repo = await temp();

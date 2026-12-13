@@ -993,6 +993,33 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 		warnings.push('The working tree has uncommitted changes, so the patch is applied in a separate worktree instead of checking out a new branch.');
 	}
 
+	const mailbox = parsed.kind === 'mailbox';
+	let branchName = options.branchName
+		?? (mailbox && parsed.subject ? `geco/${slugify(parsed.subject)}` : `geco/patch-${shorten(base.sha)}`);
+
+	// The question-free flow derives the branch name, so a previous run of
+	// the same flow derived the same name and left the patch on that branch.
+	// Suffixing it (`-2`, `-3`, ...) and applying again would silently
+	// duplicate a change that is already in the repository - the user on
+	// `main` pressing "Apply Patch Automatically" a second time expects to
+	// be told the patch is already applied, not to get another branch.
+	// Only branches auto-apply itself creates (`geco/*`) are consulted:
+	// a patch that also exists on the user's own side branch (the branch
+	// it was exported from) must still apply to `main`. A name the caller
+	// typed is the caller's decision and is never second-guessed here.
+	if (destination !== 'current' && !options.branchName) {
+		const already = await findAlreadyAppliedOnAutoBranch(git, parsed, branchName, headBranch);
+		if (already) {
+			throw new GecoError(
+				'already-applied',
+				already.worktreePath
+					? `Patch is already applied in the worktree at ${already.worktreePath} (branch "${already.branch}"): the same changes are already ${already.present} there.`
+					: `Patch is already applied on branch "${already.branch}" (${shorten(already.sha)}): Git accepts it in reverse but not forward there.`,
+				'No new branch or worktree was created. Delete that branch (or discard its uncommitted changes) first if you want to apply the patch again.',
+			);
+		}
+	}
+
 	if (options.dryRun) {
 		return {
 			parsed,
@@ -1011,10 +1038,6 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 			evaluated: found.evaluated,
 		};
 	}
-
-	const mailbox = parsed.kind === 'mailbox';
-	let branchName = options.branchName
-		?? (mailbox && parsed.subject ? `geco/${slugify(parsed.subject)}` : `geco/patch-${shorten(base.sha)}`);
 
 	let workDir = git.cwd;
 	let createdBranch: string | undefined;
@@ -1178,6 +1201,89 @@ async function patchPresentInCheckout(git: Git, raw: string): Promise<string | u
 	const inWorktree = await git.applyPatch(raw, { check: true, reverse: true });
 	if (inWorktree.exitCode === 0) {
 		return 'in the working tree';
+	}
+	return undefined;
+}
+
+interface AlreadyAppliedOnAutoBranch {
+	branch: string;
+	sha: string;
+	worktreePath?: string;
+	present?: string;
+}
+
+/**
+ * Is this patch already applied on a branch a previous auto-apply created?
+ *
+ * The derived branch name is deterministic, so the branch a previous run
+ * created is either that exact name or another `geco/*` branch. Each such
+ * branch tip is probed the same way HEAD is probed in `evaluateCandidate`:
+ * the patch must come *out* cleanly (`--reverse`) and not go *in* - that
+ * combination means the tree already holds the patch's result, not its
+ * pre-image. A branch that merely sits at the proper base (the name
+ * collision the `-2` suffix exists for) fails the reverse probe and is
+ * left alone. Branches the user created themselves are never consulted:
+ * the patch legitimately exists on the side branch it was exported from.
+ *
+ * An uncommitted apply on a worktree destination leaves the branch tip at
+ * the base, so the worktrees checked out on those branches are probed in
+ * their live index/worktree as well.
+ */
+async function findAlreadyAppliedOnAutoBranch(
+	git: Git,
+	parsed: ParsedPatch,
+	derivedBranch: string,
+	headBranch: string | undefined,
+): Promise<AlreadyAppliedOnAutoBranch | undefined> {
+	if (parsed.unavailableBinaryFiles.length > 0) {
+		return undefined;
+	}
+	const names = new Set<string>([derivedBranch]);
+	for (const branch of await git.branches()) {
+		if (branch.name.startsWith('geco/')) {
+			names.add(branch.name);
+		}
+	}
+	if (headBranch) {
+		names.delete(headBranch);
+	}
+
+	for (const name of names) {
+		const tip = await git.revParse(`refs/heads/${name}`);
+		if (!tip) {
+			continue;
+		}
+		const indexFile = tempIndexPath('probe');
+		try {
+			const reverse = await git.checkPatchAtTree(tip, parsed.raw, indexFile, { reverse: true });
+			if (!reverse.applies) {
+				continue;
+			}
+			await fsp.rm(indexFile, { force: true }).catch(() => undefined);
+			const forward = await git.checkPatchAtTree(tip, parsed.raw, indexFile);
+			if (forward.applies) {
+				continue;
+			}
+			return { branch: name, sha: tip };
+		} finally {
+			await fsp.rm(indexFile, { force: true }).catch(() => undefined);
+		}
+	}
+
+	for (const worktree of await git.worktreeList()) {
+		const worktreeBranch = worktree.branch?.startsWith('refs/heads/')
+			? worktree.branch.slice('refs/heads/'.length)
+			: worktree.branch;
+		if (!worktreeBranch || !names.has(worktreeBranch)) {
+			continue;
+		}
+		if (path.resolve(worktree.path) === path.resolve(git.cwd)) {
+			continue;
+		}
+		const present = await patchPresentInCheckout(new Git(git.exec, worktree.path), parsed.raw);
+		if (present) {
+			return { branch: worktreeBranch, sha: worktree.head ?? '', worktreePath: worktree.path, present };
+		}
 	}
 	return undefined;
 }
