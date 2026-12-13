@@ -689,8 +689,8 @@ export class Git {
 		return { applies: result.exitCode === 0, conflicts: /with conflicts/i.test(output), output };
 	}
 
-	/** Apply a patch to the working tree (and index, with `--3way`). */
-	async applyPatch(patch: string, options?: { threeWay?: boolean; check?: boolean; cached?: boolean; indexFile?: string }): Promise<GitExecResult> {
+	/** Apply a patch to the working tree (or, with `--cached`, to the index); `--check` probes without writing. */
+	async applyPatch(patch: string, options?: { threeWay?: boolean; check?: boolean; cached?: boolean; reverse?: boolean; indexFile?: string }): Promise<GitExecResult> {
 		const args = ['apply'];
 		if (options?.threeWay) {
 			args.push('--3way');
@@ -700,6 +700,9 @@ export class Git {
 		}
 		if (options?.cached) {
 			args.push('--cached');
+		}
+		if (options?.reverse) {
+			args.push('--reverse');
 		}
 		args.push('--whitespace=nowarn', '-');
 		return this.run(args, { input: patch, env: options?.indexFile ? { GIT_INDEX_FILE: options.indexFile } : undefined });

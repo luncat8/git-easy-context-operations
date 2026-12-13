@@ -591,6 +591,26 @@ describe('automatic patch placement', () => {
 		assert.equal(result.destination, 'current');
 		assert.equal(repo.read('.gitignore'), 'node_modules/\n.vscode/\ndist/\n');
 	});
+
+	for (const where of ['index', 'worktree'] as const) {
+		test(`the same change already sitting uncommitted in the ${where} is reported, not re-applied`, async () => {
+			const repo = await temp();
+			await repo.commit('base', { 'f.txt': 'one\n' });
+			await repo.commit('change', { 'f.txt': 'two\n' });
+			const patch = `${await repo.gitOk(['diff', 'HEAD~1', 'HEAD'])}\n`;
+			await repo.gitOk(['reset', '--hard', '--quiet', 'HEAD~1']);
+			await repo.gitOk(where === 'index' ? ['apply', '--cached', '-'] : ['apply', '-'], { input: patch });
+
+			const error = await expectCode(() => applyPatch(repo.ctx, { patch, applyAtHeadWithoutBranch: true }), 'already-applied');
+			assert.match(error.userMessage, new RegExp(`already in the ${where === 'index' ? 'index' : 'working tree'}`));
+			assert.deepEqual(await repo.branches(), ['main'], 'no duplicate branch was created');
+			assert.equal((await repo.worktrees()).length, 1, 'no duplicate worktree was created');
+			// `--cached` staged the change but left the file alone; plain
+			// `git apply` changed the file but not the index. Either way the
+			// local copy must be exactly what the probe found.
+			assert.equal(repo.read('f.txt'), where === 'index' ? 'one\n' : 'two\n', 'the local copy is untouched');
+		});
+	}
 });
 
 describe('applyPatch - new branch at the proper base', () => {
@@ -753,6 +773,18 @@ describe('applyPatch - new branch at the proper base', () => {
 			'ref-exists',
 		);
 		assert.match(error.userMessage, /already exists/);
+	});
+
+	test('an auto-derived branch name that is taken gets a free variant instead of an error', async () => {
+		const { repo, c1, p1 } = await scenario();
+		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1, mailbox: false });
+		const derived = `geco/patch-${c1.slice(0, 10)}`; // what `applyPatch` derives for base c1
+		await repo.gitOk(['branch', derived, c1]);
+
+		const result = await applyPatch(repo.ctx, { patch, sourceCommit: p1, targetBranch: 'main', destination: 'newBranch', commit: false });
+
+		assert.equal(result.branch, `${derived}-2`, 'the taken name is suffixed, not refused');
+		assert.ok(result.warnings.some((warning) => warning.includes('already exists')), result.warnings.join('\n'));
 	});
 
 	test('a failed apply leaves no branch behind', async () => {

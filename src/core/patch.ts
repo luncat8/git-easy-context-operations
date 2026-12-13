@@ -912,13 +912,7 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 	const headBranch = await git.headBranch();
 	let destination = options.destination ?? settings.applyPatchDestination;
 
-	if (
-		options.applyAtHeadWithoutBranch
-		&& destination !== 'current'
-		&& headSha
-		&& base.sha === headSha
-		&& base.appliesCleanly
-	) {
+	if (options.applyAtHeadWithoutBranch && headSha && base.sha === headSha && base.appliesCleanly) {
 		// "It applies on the last HEAD" is only true for the checkout as it
 		// stands: a local edit to a file the patch rewrites would make
 		// `git apply` refuse (or, worse, the 3-way fallback would fold the
@@ -930,7 +924,22 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 		const inTheWay = localChanges.some(
 			(entry) => patchPaths.has(entry.path) || (entry.originalPath !== undefined && patchPaths.has(entry.originalPath)),
 		);
-		if (!inTheWay) {
+		if (inTheWay) {
+			// The overlap may *be* this patch: an earlier run left the same
+			// changes staged or unstaged (the base probe only ever reads the
+			// committed tree, so it cannot see them). Reverse-probing the live
+			// index and worktree is read-only and answers "is the content
+			// already here" from the content itself; re-applying would only
+			// duplicate the change in a second branch/worktree.
+			const present = await patchPresentInCheckout(git, parsed.raw);
+			if (present) {
+				throw new GecoError(
+					'already-applied',
+					`Patch is already applied at HEAD (${shorten(headSha)}): the same changes are already ${present} as uncommitted work on ${headBranch ?? 'the current checkout'}.`,
+					'Commit or discard those local changes first if you want to apply the patch again.',
+				);
+			}
+		} else if (destination !== 'current') {
 			destination = 'current';
 			warnings.push(
 				`The proper base is the current HEAD (${shorten(base.sha)}), so the patch is applied directly on ${headBranch ?? 'the current checkout'} instead of creating a new branch.`,
@@ -975,7 +984,7 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 	}
 
 	const mailbox = parsed.kind === 'mailbox';
-	const branchName = options.branchName
+	let branchName = options.branchName
 		?? (mailbox && parsed.subject ? `geco/${slugify(parsed.subject)}` : `geco/patch-${shorten(base.sha)}`);
 
 	let workDir = git.cwd;
@@ -986,7 +995,16 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 
 	if (destination === 'newBranch') {
 		if (await git.branchExists(branchName)) {
-			throw new GecoError('ref-exists', `Branch "${branchName}" already exists.`, 'Pass another branch name or delete the existing branch first.');
+			if (options.branchName) {
+				// A name the caller typed is the caller's decision: refuse it.
+				throw new GecoError('ref-exists', `Branch "${branchName}" already exists.`, 'Pass another branch name or delete the existing branch first.');
+			}
+			// An auto-derived name a previous run already used: take a free
+			// variant instead of dead-ending the question-free flow with a
+			// message about a branch the user never chose.
+			const taken = branchName;
+			branchName = await safety.resolveFreeBranchName(branchName);
+			warnings.push(`Branch "${taken}" already exists, using "${branchName}".`);
 		}
 		await git.createBranch(branchName, base.sha);
 		createdBranch = branchName;
@@ -1105,6 +1123,24 @@ async function abortAmIfInProgress(git: Git): Promise<void> {
 	if (await git.amInProgress()) {
 		await git.amPatch('', { abort: true });
 	}
+}
+
+/**
+ * Where (if at all) the patch's changes already live in the checkout - the
+ * live index first, then the working tree. Both probes are `git apply
+ * --check --reverse`, which never writes anything: success means git can
+ * take the patch *back out* here, i.e. the content it produces is present.
+ */
+async function patchPresentInCheckout(git: Git, raw: string): Promise<string | undefined> {
+	const inIndex = await git.applyPatch(raw, { check: true, cached: true, reverse: true });
+	if (inIndex.exitCode === 0) {
+		return 'in the index';
+	}
+	const inWorktree = await git.applyPatch(raw, { check: true, reverse: true });
+	if (inWorktree.exitCode === 0) {
+		return 'in the working tree';
+	}
+	return undefined;
 }
 
 interface ApplyInWorktreeOptions {

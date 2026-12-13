@@ -4,6 +4,27 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
+## 0.4.45
+
+### Fixed
+
+- **Apply Patch Automatically** no longer commits a plain-diff patch with an
+  empty message under the default `am` mode: the commit is titled
+  `Apply <patch file>` (mailbox patches still keep the message `git am`
+  replays). A subject-less commit shows as a blank row in the graph, so the
+  applied patch looked missing - and the next click then reported "already
+  applied" against a commit nobody could identify.
+- Auto-apply recognizes a patch that is already present as *uncommitted*
+  changes (staged, or only in the working tree) and reports it as already
+  applied, instead of creating a duplicate branch/worktree and applying the
+  same patch a second time. The check reverse-probes the live index and
+  working tree (`git apply --check --reverse`, read-only) - it never consults
+  commit history.
+- The question-free flow no longer dead-ends with "Branch ... already exists"
+  when the branch name it derived was already used by a previous run: it takes
+  a free variant (`...-2`) and says so in the report. A branch name typed by
+  hand is still refused, as before.
+
 ## 0.4.44
 
 ### Fixed

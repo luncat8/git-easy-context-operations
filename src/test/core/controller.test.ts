@@ -1301,6 +1301,51 @@ describe('controller - apply patch automatically', () => {
 		}
 	});
 
+	it('with the default am mode a plain diff is committed under a readable subject, never an empty one', async () => {
+		const { repo, sideSha, baseSha } = await withSideBranch();
+		try {
+			const patchPath = `${repo.root}/side.diff`;
+			fs.writeFileSync(patchPath, `${await repo.gitOk(['diff', `${baseSha}..${sideSha}`])}\n`, 'utf8');
+
+			// DEFAULT_SETTINGS.patchApplyMode is 'am' - the settings the user
+			// gets without touching anything.
+			const ui = new FakeUI({ files: [patchPath] });
+			await new Controller({ ui, settings: { ...DEFAULT_SETTINGS }, exec: repo.exec, lastPatchFile: patchMemory().memory })
+				.applyPatchAutomatically(repo.dir);
+
+			assert.match(ui.askCalls[0]?.message ?? '', /Patch applied at/, ui.transcript);
+			assert.equal(await repo.gitOk(['branch', '--show-current']), 'main', 'applied on the current branch');
+			assert.equal(await repo.subject('main'), 'Apply side.diff', 'the commit names the patch instead of having no message');
+			assert.deepEqual(await repo.statusLines(), [], 'the change was committed, not left behind');
+		} finally {
+			repo.cleanup();
+		}
+	});
+
+	it('reports the patch as already applied when it sits uncommitted, instead of applying it twice', async () => {
+		const { source, patchPath, target } = await exportedPatch();
+		try {
+			const firstUi = new FakeUI({ files: [patchPath] });
+			await new Controller({ ui: firstUi, settings: { ...DEFAULT_SETTINGS, patchApplyMode: 'apply' }, exec: target.repo.exec, lastPatchFile: patchMemory().memory })
+				.applyPatchAutomatically(target.repo.dir);
+			assert.deepEqual(await target.repo.statusLines(), ['A  side.txt'], 'first click left the change staged');
+
+			const secondUi = new FakeUI({ files: [patchPath] });
+			await new Controller({ ui: secondUi, settings: { ...DEFAULT_SETTINGS, patchApplyMode: 'apply' }, exec: target.repo.exec, lastPatchFile: patchMemory().memory })
+				.applyPatchAutomatically(target.repo.dir);
+
+			assert.equal(secondUi.messages.length, 1, secondUi.transcript);
+			assert.equal(secondUi.messages[0]!.kind, 'info');
+			assert.match(secondUi.messages[0]!.message, /already applied/, secondUi.transcript);
+			assert.deepEqual(await target.repo.branches(), ['main'], 'no duplicate branch was created');
+			assert.equal((await target.repo.worktrees()).length, 1, 'no duplicate worktree was created');
+			assert.deepEqual(await target.repo.statusLines(), ['A  side.txt'], 'the uncommitted copy is untouched');
+		} finally {
+			source.repo.cleanup();
+			target.repo.cleanup();
+		}
+	});
+
 	it('applies on the current branch - no new branch, no commit - when the patch fits the latest HEAD', async () => {
 		const { repo } = await createLinearRepo();
 		try {

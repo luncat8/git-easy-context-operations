@@ -1751,6 +1751,11 @@ export class Controller {
 					destination,
 					branchName,
 					commit: this.settings.patchApplyMode === 'am',
+					// A plain diff carries no commit message of its own, and
+					// mode `am` still commits it: give it a readable subject
+					// instead of an empty one. Mailbox patches keep the
+					// message `git am` replays (this is ignored there).
+					commitMessage: parsePatch(materialized.patch).kind === 'mailbox' ? undefined : `Apply ${materialized.label}`,
 				});
 			});
 
@@ -1839,10 +1844,16 @@ export class Controller {
 				sourceCommit: parsed.commitSha,
 				destination,
 				// No branch-name question: `applyPatch` derives one from the
-				// patch subject / base. `commit: false` also keeps a mailbox
-				// patch out of `git am`: the change stays staged and
-				// uncommitted so the user picks the commit name themselves.
+				// patch subject / base.
 				commit: this.settings.patchApplyMode === 'am',
+				// A plain diff carries no commit message of its own, and
+				// mode `am` still commits it: give it a readable subject
+				// instead of an empty one - a subject-less commit shows as a
+				// blank row in the graph, so the applied patch looks missing
+				// and the next click reports "already applied" against a
+				// commit the user cannot identify. Mailbox patches keep the
+				// message `git am` replays (this is ignored there).
+				commitMessage: parsed.kind === 'mailbox' ? undefined : `Apply ${materialized.label}`,
 				// When the patch fits the latest HEAD, no branch is needed
 				// to hold it: apply it on the current branch.
 				applyAtHeadWithoutBranch: true,
