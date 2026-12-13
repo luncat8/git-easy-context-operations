@@ -4,6 +4,16 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
+## 0.4.44
+
+### Fixed
+
+- Auto-apply tries HEAD before a mailbox patch's original parent. It checks
+  the current contents instead of using commit history to reject duplicates,
+  so reverted changes can be reapplied. Conflicts can still fall back to a
+  new branch at a fitting base.
+- Preserve carriage returns in diff hunks that change file line endings.
+
 ## 0.4.43
 
 ### Fixed

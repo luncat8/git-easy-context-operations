@@ -1245,8 +1245,6 @@ describe('controller - apply patch automatically', () => {
 		try {
 			const patchPath = `${repo.root}/already.patch`;
 			fs.writeFileSync(patchPath, await repo.gitOk(['format-patch', '-1', '--stdout', sideSha]), 'utf8');
-			// Land the change on HEAD so it really is "already applied" on this
-			// line (the check is scoped to HEAD, not to the whole graph).
 			await repo.gitOk(['merge', '--quiet', '--no-edit', 'side']);
 			const before = await repo.sha('HEAD');
 			const ui = new FakeUI({ files: [patchPath] });
@@ -1267,8 +1265,6 @@ describe('controller - apply patch automatically', () => {
 		try {
 			const patchPath = `${repo.root}/already.patch`;
 			fs.writeFileSync(patchPath, await repo.gitOk(['format-patch', '-1', '--stdout', sideSha]), 'utf8');
-			// Land the change on HEAD so it really is "already applied" on this
-			// line (the check is scoped to HEAD, not to the whole graph).
 			await repo.gitOk(['merge', '--quiet', '--no-edit', 'side']);
 			const remembered = patchMemory(patchPath);
 			// The dialog is cancelled: nothing may be applied a second time.
@@ -1288,8 +1284,6 @@ describe('controller - apply patch automatically', () => {
 	it('applies a plain-diff patch when the same change exists only on another branch', async () => {
 		const { repo, sideSha, baseSha } = await withSideBranch();
 		try {
-			// A plain diff carries no commit SHA, so only the patch-id check can
-			// match - and that match must be scoped to HEAD, not the whole graph.
 			const patchPath = `${repo.root}/side.diff`;
 			fs.writeFileSync(patchPath, `${await repo.gitOk(['diff', `${baseSha}..${sideSha}`])}\n`, 'utf8');
 			assert.doesNotMatch(fs.readFileSync(patchPath, 'utf8'), /^From /m, 'sanity: plain diff, not a mailbox patch');
@@ -1300,12 +1294,8 @@ describe('controller - apply patch automatically', () => {
 
 			assert.equal(ui.messages.filter((m) => /already applied/i.test(m.message)).length, 0, ui.transcript);
 			assert.match(ui.askCalls[0]?.message ?? '', /Patch applied at/, ui.transcript);
-			// The change is not on HEAD/main, so refusing would be wrong; it must
-			// have been applied (at HEAD or on a new branch/worktree).
-			const onHead = fs.existsSync(`${repo.dir}/side.txt`);
-			const branches = await repo.branches();
-			const onNewBranch = branches.some((b) => b.startsWith('geco/'));
-			assert.equal(onHead || onNewBranch, true, `expected the patch to be applied; branches=${branches.join(', ')} transcript=${ui.transcript}`);
+			assert.equal(await repo.gitOk(['branch', '--show-current']), 'main');
+			assert.deepEqual(await repo.statusLines(), ['A  side.txt']);
 		} finally {
 			repo.cleanup();
 		}
@@ -1348,18 +1338,17 @@ describe('controller - apply patch automatically', () => {
 			const sideSha = await repo.commit('side b change', { 'b.txt': 'side b\n' });
 			const patchPath = `${repo.root}/side-b.patch`;
 			fs.writeFileSync(patchPath, await repo.gitOk(['format-patch', '-1', '--stdout', sideSha]), 'utf8');
-		await repo.checkout('main');
-		// The source commit still exists on `side` but NOT on HEAD (main) - the
-		// "already applied" check must not block applying the same change here.
+			await repo.checkout('main');
+			const mainHead = await repo.commit('conflicting change', { 'b.txt': 'main b\n' });
 
-		const ui = new FakeUI({ files: [patchPath] });
-		await new Controller({ ui, settings: { ...DEFAULT_SETTINGS, patchApplyMode: 'apply' }, exec: repo.exec, lastPatchFile: patchMemory().memory })
-			.applyPatchAutomatically(repo.dir);
+			const ui = new FakeUI({ files: [patchPath] });
+			await new Controller({ ui, settings: { ...DEFAULT_SETTINGS, patchApplyMode: 'apply' }, exec: repo.exec, lastPatchFile: patchMemory().memory })
+				.applyPatchAutomatically(repo.dir);
 
 			assert.equal(await repo.hasBranch('geco/side-b-change'), true, (await repo.branches()).join(', '));
 			assert.equal(await repo.sha('geco/side-b-change'), shas.v02, 'the branch sits at the proper base, with no commit on top');
 			assert.equal(await repo.gitOk(['rev-parse', '--abbrev-ref', 'HEAD']), 'geco/side-b-change');
-			assert.equal(await repo.sha('main'), shas.v04, 'main itself did not move');
+			assert.equal(await repo.sha('main'), mainHead, 'main itself did not move');
 			assert.equal(repo.read('b.txt'), 'side b\n');
 			assert.deepEqual(await repo.statusLines(), ['M  b.txt'], 'the change is staged on the new branch, not committed');
 		} finally {

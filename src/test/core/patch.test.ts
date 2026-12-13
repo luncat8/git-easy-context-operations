@@ -2,7 +2,7 @@ import { test, describe, afterEach } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { applyPatch, findProperBase, materializePatch, parsePatch, patchAlreadyAppliedReason } from '../../core/patch';
+import { applyPatch, findProperBase, materializePatch, parsePatch } from '../../core/patch';
 import { GecoError } from '../../core/errors';
 import { createTempRepo, type TempRepo } from '../helpers/tempRepo';
 
@@ -541,66 +541,55 @@ describe('findProperBase', () => {
 	});
 });
 
-describe('patchAlreadyAppliedReason', () => {
-	test('the commit a mailbox patch came from is already on the current branch', async () => {
-		const { repo, p1 } = await scenario();
-		// Land the commit on HEAD so it is genuinely on the current line.
-		// (merge -s ours makes p1 reachable from HEAD without conflicting with
-		// main's own change to the same file.)
+describe('automatic patch placement', () => {
+	test('a merge that discarded the patch does not block branching at its proper base', async () => {
+		const { repo, c1, p1 } = await scenario();
 		await repo.gitOk(['merge', '-s', 'ours', '--quiet', '--no-edit', 'feature']);
 		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1 });
-
-		const reason = await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch));
-
-		assert.match(reason ?? '', /already on the current branch/);
-		assert.match(reason ?? '', new RegExp(p1.slice(0, 7)));
+		const result = await applyPatch(repo.ctx, {
+			patch, sourceCommit: p1, applyAtHeadWithoutBranch: true, destination: 'current', commit: false,
+		});
+		assert.equal(result.destination, 'newBranch');
+		assert.equal(result.base.sha, c1);
+		assert.equal(repo.read('f.txt'), 'feature\n');
 	});
 
-	test('a mailbox patch whose commit exists only on another branch is NOT flagged', async () => {
-		const { repo, p1 } = await scenario();
-		// p1 is on `feature`, not on `main` (HEAD) - the change is not on this
-		// line and may still need to be applied here.
-		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1 });
+	for (const kind of ['mailbox', 'diff']) {
+		test(`a reverted ${kind} change applies directly at HEAD despite its history`, async () => {
+			const repo = await temp();
+			await repo.commit('base', { 'f.txt': 'one\n' });
+			const sha = await repo.commit('change', { 'f.txt': 'two\n' });
+			const patch = kind === 'mailbox'
+				? (await materializePatch(repo.ctx, { kind: 'commit', commit: sha })).patch
+				: `${await repo.gitOk(['diff', 'HEAD~1', 'HEAD'])}\n`;
+			await repo.gitOk(['revert', '--no-edit', sha]);
+			const head = await repo.sha('HEAD');
+			const result = await applyPatch(repo.ctx, {
+				patch, sourceCommit: parsePatch(patch).commitSha, applyAtHeadWithoutBranch: true, commit: false,
+			});
+			assert.equal(result.destination, 'current');
+			assert.equal(result.base.sha, head);
+			assert.equal(repo.read('f.txt'), 'two\n');
+		});
+	}
 
-		const reason = await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch));
-
-		assert.equal(reason, undefined);
-	});
-
-	test('the same change under a different commit hash is recognised by patch-id', async () => {
+	test('detects the current change even if committed together with unrelated edits', async () => {
 		const repo = await temp();
 		await repo.commit('base', { 'f.txt': 'one\n' });
-		await repo.commit('the change', { 'f.txt': 'two\n' });
-		// A plain diff carries no `From <sha>` line, so only patch equivalence
-		// can recognise it - and HEAD already holds exactly that change.
-		const patch = await repo.gitOk(['diff', 'HEAD~1', 'HEAD']);
-
-		const reason = await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch));
-
-		assert.match(reason ?? '', /same patch-id/);
+		await repo.commit('combined', { 'f.txt': 'two\n', 'other.txt': 'other\n' });
+		const patch = `${await repo.gitOk(['diff', 'HEAD~1', 'HEAD', '--', 'f.txt'])}\n`;
+		await expectCode(() => applyPatch(repo.ctx, { patch, applyAtHeadWithoutBranch: true }), 'already-applied');
+		assert.deepEqual(await repo.branches(), ['main']);
 	});
 
-
-	test('the same change on another branch (different commit) is NOT flagged when not on HEAD', async () => {
-		const repo = await temp();
-		await repo.commit('base', { 'f.txt': 'one\n' });
-		await repo.checkout('side', { create: true });
-		await repo.commit('the change', { 'f.txt': 'two\n' });
-		await repo.checkout('main');
-		// The side commit has the same diff but is not reachable from HEAD.
-		const patch = await repo.gitOk(['diff', 'HEAD', 'side']);
-
-		const reason = await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch));
-
-		assert.equal(reason, undefined);
-	});
-
-	test('a patch that fits but was never applied is not flagged', async () => {
-		const { repo, p1 } = await scenario();
-		await repo.gitOk(['branch', '-D', 'feature']);
-		const { patch } = await materializePatch(repo.ctx, { kind: 'commit', commit: p1 });
-
-		assert.equal(await patchAlreadyAppliedReason(repo.ctx, parsePatch(patch)), undefined);
+	test('preserves CR in a removed line when the patch itself uses LF', async () => {
+		const repo = await temp({ config: { 'core.autocrlf': 'false' } });
+		await repo.commit('base', { '.gitignore': 'node_modules/\r\n.vscode/' });
+		const patch = 'diff --git a/.gitignore b/.gitignore\n--- a/.gitignore\n+++ b/.gitignore\n'
+			+ '@@ -1,2 +1,3 @@\n-node_modules/\r\n-.vscode/\n\\ No newline at end of file\n+node_modules/\n+.vscode/\n+dist/\n';
+		const result = await applyPatch(repo.ctx, { patch, applyAtHeadWithoutBranch: true, commit: false });
+		assert.equal(result.destination, 'current');
+		assert.equal(repo.read('.gitignore'), 'node_modules/\n.vscode/\ndist/\n');
 	});
 });
 

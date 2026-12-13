@@ -674,12 +674,15 @@ export class Git {
 	 * A throw-away index file is populated with the candidate tree and the patch
 	 * is checked against it, so the user's index and worktree are never touched.
 	 */
-	async checkPatchAtTree(rev: string, patch: string, indexFile: string, options?: { threeWay?: boolean }): Promise<{ applies: boolean; conflicts: boolean; output: string }> {
+	async checkPatchAtTree(rev: string, patch: string, indexFile: string, options?: { threeWay?: boolean; reverse?: boolean }): Promise<{ applies: boolean; conflicts: boolean; output: string }> {
 		await this.ok(['read-tree', rev], { env: { GIT_INDEX_FILE: indexFile } });
 		// `--check` cannot be combined with `--3way`, so the 3-way probe really
 		// applies into the throw-away index (which is deleted right afterwards).
 		const args = ['apply', '--cached', '--whitespace=nowarn'];
 		args.push(options?.threeWay ? '--3way' : '--check');
+		if (options?.reverse) {
+			args.push('--reverse');
+		}
 		args.push('-');
 		const result = await this.run(args, { env: { GIT_INDEX_FILE: indexFile }, input: patch });
 		const output = `${result.stdout}${result.stderr}`.trim();
@@ -836,30 +839,6 @@ export class Git {
 			commits.push({ sha: match[2]!, alreadyThere: match[1] === '-', subject: match[3] ?? '' });
 		}
 		return commits;
-	}
-
-	/**
-	 * The patch ids of a raw patch text (a plain diff or a `format-patch`
-	 * mailbox - `git patch-id` skips the mail headers itself). One id per
-	 * commit in the patch, in order; an empty list when the patch carries no
-	 * hunks `patch-id` can hash (binary-only, mode-only, garbage).
-	 */
-	async patchIdsOfPatch(patch: string): Promise<string[]> {
-		if (!patch.trim()) {
-			return [];
-		}
-		const result = await this.run(['patch-id', '--stable'], { input: patch });
-		if (result.exitCode !== 0) {
-			return [];
-		}
-		const ids: string[] = [];
-		for (const line of result.stdout.split('\n')) {
-			const first = line.trim().split(/\s+/)[0];
-			if (first && /^[0-9a-f]{7,64}$/.test(first) && !ids.includes(first)) {
-				ids.push(first);
-			}
-		}
-		return ids;
 	}
 
 	/**

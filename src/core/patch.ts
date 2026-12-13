@@ -195,7 +195,9 @@ export function parsePatch(raw: string): ParsedPatch {
 	flush();
 
 	return {
-		raw: text,
+		// Normalize a uniformly CRLF-encoded patch, but preserve mixed endings:
+		// a CR in a hunk can be part of the original or replacement blob.
+		raw: /(^|[^\r])\n/.test(raw) ? raw : text,
 		kind,
 		files: files.filter((f) => f.path || f.oldPath),
 		commitCount,
@@ -430,6 +432,8 @@ export interface FindBaseOptions {
 	sourceCommit?: string;
 	targetBranch?: string;
 	extraCandidates?: string[];
+	/** Auto-apply: try HEAD before mailbox hints and detect a reverse-only fit there. */
+	autoHead?: boolean;
 	maxCandidates?: number;
 	/** Stop as soon as a base is found (default: true). */
 	stopAtFirstMatch?: boolean;
@@ -470,7 +474,7 @@ export async function findProperBase(ctx: RepoContext, options: FindBaseOptions)
 	const evaluated: BaseEvaluation[] = [];
 
 	for (const candidate of candidates) {
-		const evaluation = await evaluateCandidate(ctx, parsed, candidate, verify);
+		const evaluation = await evaluateCandidate(ctx, parsed, candidate, verify, options.autoHead && candidate.ref === 'HEAD');
 		evaluated.push(evaluation);
 		if (stopAtFirstMatch && (evaluation.exact || evaluation.appliesCleanly)) {
 			break;
@@ -525,6 +529,10 @@ async function collectCandidates(ctx: RepoContext, options: FindBaseOptions): Pr
 	const targetBranch = options.targetBranch ?? (await git.headBranch());
 	const targetSha = targetBranch ? await git.revParse(`refs/heads/${targetBranch}`) : undefined;
 
+	if (options.autoHead) {
+		add(await git.revParse('HEAD'), 'HEAD', 'HEAD');
+	}
+
 	if (options.sourceCommit) {
 		const sourceSha = await git.tryRun(['rev-parse', '--verify', '--quiet', `${options.sourceCommit}^{commit}`]);
 		if (sourceSha) {
@@ -562,7 +570,7 @@ async function collectCandidates(ctx: RepoContext, options: FindBaseOptions): Pr
 	return [...extras, ...out.slice(0, Math.max(0, limit - extras.length))];
 }
 
-async function evaluateCandidate(ctx: RepoContext, parsed: ParsedPatch, candidate: BaseCandidate, verify: boolean): Promise<BaseEvaluation> {
+async function evaluateCandidate(ctx: RepoContext, parsed: ParsedPatch, candidate: BaseCandidate, verify: boolean, autoHead = false): Promise<BaseEvaluation> {
 	const { git } = ctx;
 	const paths = Array.from(new Set(parsed.files.flatMap((f) => [f.path, f.oldPath].filter(Boolean))));
 	const tree = await git.lsTreePaths(candidate.sha, paths);
@@ -580,7 +588,7 @@ async function evaluateCandidate(ctx: RepoContext, parsed: ParsedPatch, candidat
 			mismatched.push(file.path);
 			continue;
 		}
-		if (file.preImageBlob && !blobMatches(entry.sha, file.preImageBlob)) {
+		if (file.preImageBlob ? !blobMatches(entry.sha, file.preImageBlob) : file.hunkCount > 0) {
 			mismatched.push(file.path);
 		}
 	}
@@ -599,7 +607,8 @@ async function evaluateCandidate(ctx: RepoContext, parsed: ParsedPatch, candidat
 		mismatchedPaths: mismatched,
 	};
 
-	if (exact || !verify) {
+	const probeHead = autoHead && parsed.unavailableBinaryFiles.length === 0;
+	if ((exact && !probeHead) || !verify) {
 		if (!verify && !exact) {
 			evaluation.reason = 'not verified';
 		}
@@ -615,10 +624,24 @@ async function evaluateCandidate(ctx: RepoContext, parsed: ParsedPatch, candidat
 	try {
 		const check = await git.checkPatchAtTree(candidate.sha, parsed.raw, indexFile);
 		if (check.applies) {
+			if (exact) {
+				return evaluation;
+			}
 			evaluation.appliesCleanly = true;
 			evaluation.reason = '`git apply --check` succeeded';
 			evaluation.score = 60;
 			return evaluation;
+		}
+		if (probeHead) {
+			// A matching commit can have been reverted or discarded in a merge.
+			// Only stop if the whole patch works backwards but not forwards.
+			const reverse = await git.checkPatchAtTree(candidate.sha, parsed.raw, indexFile, { reverse: true });
+			if (reverse.applies) {
+				throw new GecoError('already-applied', `Patch is already applied at HEAD (${shorten(candidate.sha)}): Git accepts it in reverse but not forward.`);
+			}
+			evaluation.exact = false;
+			evaluation.appliesCleanly = false;
+			evaluation.score = 0;
 		}
 		if (ctx.settings.threeWayApply) {
 			await fsp.rm(indexFile, { force: true }).catch(() => undefined);
@@ -750,81 +773,6 @@ async function installRecoveredBinaryFiles(git: Git, files: readonly RecoveredBi
 	}
 }
 
-/**
- * Is this patch already applied on the current branch? Returns *why* when it
- * is (a sentence for the log / notification), `undefined` when it looks new.
- *
- * The check is scoped to commits reachable from HEAD - not the whole graph
- * (`--all`). The same change may legitimately exist on another branch (or a
- * forked line that was never merged here) while still needing to be applied on
- * this one; treating "exists somewhere in the repo" as "already applied" would
- * block that case. "Reachable from HEAD" is the question that matters: would
- * applying this patch here duplicate work that is already on this line?
- *
- * Three proofs, strongest first - any one is enough:
- *
- *  1. **the commit itself is on HEAD**: a mailbox patch names the commit it
- *     was made from (`From <sha> ...`); when that sha is an ancestor of HEAD,
- *     the change is already on this line by definition;
- *  2. **patch equivalence**: `git patch-id` hashes the change while ignoring
- *     parent, author, date and message, so the same edit committed twice
- *     under different hashes still matches. Every commit of the patch must
- *     have a counterpart on HEAD - a half-applied series is not "already
- *     applied", it is work still to do;
- *  3. (left to the caller) `git apply` / `git am` failing on the change is
- *     also treated as "not usable" by the automatic flow - this function is
- *     the cheap, explainable pre-check, not the only guard.
- *
- * Only the newest `maxCommits` commits reachable from HEAD are patch-id
- * compared: the history can be long, and a patch whose twin is older than
- * that is re-checked by the apply itself.
- */
-export async function patchAlreadyAppliedReason(
-	ctx: RepoContext,
-	parsed: ParsedPatch,
-	options: { maxCommits?: number } = {},
-): Promise<string | undefined> {
-	const { git } = ctx;
-	if (parsed.files.length === 0) {
-		return undefined;
-	}
-
-	if (parsed.commitSha) {
-		const sha = await git.tryRun(['rev-parse', '--verify', '--quiet', `${parsed.commitSha}^{commit}`]);
-		if (sha && await git.isAncestor(sha, 'HEAD')) {
-			return `commit ${shorten(sha)}${parsed.subject ? ` ("${parsed.subject}")` : ''} is already on the current branch`;
-		}
-	}
-
-	const incoming = await git.patchIdsOfPatch(parsed.raw);
-	if (incoming.length === 0) {
-		return undefined;
-	}
-	const limit = Math.max(1, options.maxCommits ?? 200);
-	// Only commits reachable from HEAD: the same change may legitimately exist
-	// on another branch while still needing to be applied on this one.
-	const commits = await git.revList(['HEAD', `--max-count=${limit}`]);
-	// Two git processes for the whole HEAD history slice (`git show` + `git
-	// patch-id`) instead of two *per commit*: the per-commit loop spawned up
-	// to 400 processes for the default 200 commits on every click.
-	const idsBySha = await git.patchIdsOfCommits(commits);
-	const wanted = new Set(incoming);
-	const matched = new Map<string, string>();
-	for (const sha of commits) {
-		const id = idsBySha.get(sha);
-		if (id && wanted.has(id) && !matched.has(id)) {
-			matched.set(id, sha);
-		}
-	}
-	if (matched.size === incoming.length) {
-		const first = matched.get(incoming[0]!)!;
-		return incoming.length === 1
-			? `the same change is already on the current branch as commit ${shorten(first)} (same patch-id)`
-			: `all ${incoming.length} commits of this patch series are already on the current branch (same patch-ids, e.g. ${shorten(first)})`;
-	}
-	return undefined;
-}
-
 // ------------------------------------------------------------------- applying
 
 export interface ApplyPatchOptions {
@@ -899,11 +847,15 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 	const threeWay = options.threeWay ?? settings.threeWayApply;
 	const warnings: string[] = [];
 
+	// A mailbox parent is a useful fallback, not a reason to skip a newer
+	// HEAD that takes the patch. Explicitly selected bases still win.
+	const autoHead = options.applyAtHeadWithoutBranch && !options.base;
 	const found = await findProperBase(ctx, {
 		patch: options.patch,
 		sourceCommit: options.sourceCommit,
 		targetBranch: options.targetBranch,
 		extraCandidates: options.base ? [options.base] : undefined,
+		autoHead,
 		maxCandidates: options.base ? 1 : options.maxCandidates,
 		stopAtFirstMatch: !options.dryRun,
 	});
@@ -986,6 +938,9 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 		}
 	}
 
+	if (autoHead && destination === 'current' && base.sha !== headSha) {
+		destination = 'newBranch';
+	}
 	if (destination === 'current' && base.sha !== headSha) {
 		throw new GecoError(
 			'unsupported',

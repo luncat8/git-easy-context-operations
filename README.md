@@ -69,11 +69,11 @@ and VSCodium, no proposed API needed for the default install.
   **Apply Patch Automatically** ahead of the interactive apply); they work
   on the whole repository, not on a clicked commit -
   including **Apply Patch Automatically**, which re-applies the patch file you
-  used last time with no questions at all, leaves the result **uncommitted**
-  (staged, ready for you to commit under your own name) - applied directly on
-  the current branch, with no new branch created, when the patch fits the latest
-  HEAD - and only opens the file dialog when that file is missing, invalid or
-  already in the graph.
+  used last time directly on the current branch when it fits HEAD. Set
+  `geco.patchApplyMode` to `apply` to leave the result uncommitted. If it conflicts there, the command looks for a fitting base for a new
+  branch or worktree. It reopens the file dialog if the remembered file is
+  unusable, including when Git accepts it only in reverse at HEAD. A commit
+  in history alone never blocks reapplying a reverted change.
 - **Header history actions** - both headers share one order (after the
   header's original buttons): apply automatically, apply, fast-forward main,
   Squash, rename commit, rename branch, remove redundant, clean, undo,
@@ -158,7 +158,7 @@ The built-in **Source Control Graph** needs a proposed VS Code API
 (`contribSourceControlHistoryItemMenu`), which a published extension cannot
 declare - so the repository ships a second build for it. *Install* from -graph.vsix to enable it.
 That build reports itself as `<version>+graph` in the Extensions view (e.g.
-`0.4.43+graph`); the distinct version is what makes VS Code offer the
+`0.4.44+graph`); the distinct version is what makes VS Code offer the
 *Restart Extensions* / *Reload Window* prompt after installing it over the
 publishable build - accept it, otherwise the previous build keeps running.
 

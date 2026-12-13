@@ -73,7 +73,6 @@ import {
 	findProperBase,
 	materializePatch,
 	parsePatch,
-	patchAlreadyAppliedReason,
 	type ApplyPatchResult,
 	type BaseEvaluation,
 	type PatchSource,
@@ -1766,26 +1765,15 @@ export class Controller {
 	 *  1. the file remembered from the last successful run in this
 	 *     repository is tried first, with no dialog at all;
 	 *  2. when there is none - or it is missing, unreadable, not a patch,
-	 *     already in the graph, or does not apply for any other reason -
+	 *     already present at HEAD, or does not apply for any other reason -
 	 *     the file dialog opens and the picked file is tried instead;
 	 *  3. a file picked in the dialog that also fails is reported as an
 	 *     error (no second dialog: the user just chose that file, looping
 	 *     back to the picker would only ask the same question again).
 	 *
-	 * Everything the interactive flow asks about is answered from the
-	 * defaults instead: the destination is `geco.applyPatchDestination`,
-	 * the branch name is derived from the patch (its subject for a mailbox
-	 * patch, `geco/patch-<base>` otherwise) - except when the patch applies
-	 * cleanly on the latest HEAD itself, in which case it is applied
-	 * directly on the current branch and no branch (and no worktree) is
-	 * created at all - and **nothing is committed** -
-	 * the change lands staged in the working tree (on the new branch / in
-	 * the worktree, or on the current branch) and the user commits it
-	 * themselves, with their own message and authorship. Once that commit
-	 * exists, a repeat click recognises the patch as "already in the graph"
-	 * (by `git patch-id`); a repeat click *before* committing applies the
-	 * file again - on a dirty tree the new-branch destination falls back
-	 * to a separate worktree, which the report says. The result report
+	 * Try HEAD first. If it conflicts, use the configured branch/worktree
+	 * destination at a fitting base, deriving the branch name from the patch.
+	 * `geco.patchApplyMode` controls whether to commit. The result report
 	 * (with *Undo*) is shared with the interactive flow: it is a report,
 	 * not a question, so it is handed over without waiting for its answer
 	 * (see {@link followUpWithoutWaiting}) - awaiting it kept this command
@@ -1842,13 +1830,6 @@ export class Controller {
 		const materialized = await this.ui.withProgress('Building patch', () => materializePatch(ctx, { kind: 'file', path: patchFile }));
 		const parsed = parsePatch(materialized.patch);
 
-		const alreadyReason = await this.ui.withProgress('Checking whether the patch is already in the graph', () =>
-			patchAlreadyAppliedReason(ctx, parsed),
-		);
-		if (alreadyReason) {
-			throw new GecoError('already-applied', `Patch "${materialized.label}" is already applied: ${alreadyReason}.`);
-		}
-
 		const destination = this.settings.applyPatchDestination;
 		const result = await this.ui.withProgress('Applying patch', (report) => {
 			report(`applying "${materialized.label}" (${destination})`);
@@ -1863,7 +1844,7 @@ export class Controller {
 				// uncommitted so the user picks the commit name themselves.
 				commit: this.settings.patchApplyMode === 'am',
 				// When the patch fits the latest HEAD, no branch is needed
-				// to hold it: apply it on the current branch, uncommitted.
+				// to hold it: apply it on the current branch.
 				applyAtHeadWithoutBranch: true,
 			});
 		});
