@@ -959,14 +959,15 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 			'Apply it on a new branch or in a separate worktree instead - that is the whole point of finding the proper base.',
 		);
 	}
-	// A *committed* apply on the current checkout commits paths it writes, so
-	// any local change the patch touches would be committed along with it (or,
+	// A *committed* apply on the current checkout commits the paths it writes,
+	// so a local change the patch touches would be committed along with it (or,
 	// with a plain `git apply` over an edited file in another region, silently
 	// folded into the patch's own change). A commit swallows the user's work -
-	// the one thing an apply here must never do - so it goes to a branch at HEAD
-	// instead, which the dirty-tree rule below turns into a separate worktree.
-	// An uncommitted apply is fine: git restores the tracked file, leaves
-	// untracked files alone, and the staged change is all that is committed.
+	// the one thing an apply here must never do - so it goes to a branch of its
+	// own instead, which the dirty-tree rule below turns into a separate
+	// worktree. An *uncommitted* apply needs no such care: git restores the
+	// tracked file it rewrites, leaves untracked files alone, and the result
+	// stays staged for review.
 	if (destination === 'current' && options.commit) {
 		const patchPaths = new Set(parsed.files.flatMap((f) => [f.path, f.oldPath].filter(Boolean)));
 		const localChanges = (await git.status({ includeUntracked: true })).filter(
@@ -1324,10 +1325,10 @@ async function applyInWorktree(git: Git, parsed: ParsedPatch, options: ApplyInWo
 		}
 		const message = options.commitMessage ?? (parsed.subject || '');
 		// An empty message is a legitimate commit message - a patch taken from
-		// a commit that had none carries none - so this is only about not
-		// letting git trade `--allow-empty-message` for an editor session: a
-		// truly empty `-F -` input still needs the flag, and `-m ""` keeps git
-		// from waiting on one (with an empty stdin it does not).
+		// a commit that had none carries none, and the user asked for none - so
+		// it is neither invented nor refused: `--allow-empty-message` with
+		// `-m ""`. Reading the message from stdin (`-F -`) would leave git
+		// waiting for an editor when the stream closes empty.
 		const messageText = `${message}\n`;
 		const env = { GIT_EDITOR: 'true' };
 		const commitResult = message.trim()
