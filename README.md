@@ -21,10 +21,12 @@ and VSCodium, no proposed API needed for the default install.
 
 ## What it does
 
-- **Squash N commits** - combine any contiguous run into one. Local tags on
-  the selected commits move to the combined commit; tags on replayed commits
-  follow their respective commits. Signed tags block the squash and existing
-  remote tags are not updated automatically.
+- **Squash N commits** - combine any contiguous run into one. If the combined
+  tree matches its base (for example, adding and then removing a file), the
+  selected commits are removed instead of creating an empty commit. Local tags
+  on the selected commits follow the replacement commit or base; tags on replayed
+  commits follow their respective commits. Signed tags block the squash and
+  existing remote tags are not updated automatically.
 - **Reorder a commit in the list** - move one commit up or down the first-parent
   line (the default `-1` swaps it with the previous one); when files changed in
   between, the flow offers only the farthest safe shift next to *Cancel* -

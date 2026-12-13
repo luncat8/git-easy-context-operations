@@ -98,6 +98,52 @@ describe('squashCommits', () => {
 		assert.equal(result.backupRef?.startsWith('refs/geco/squash/main/'), true, 'a recovery point was created');
 	});
 
+	test('annihilates an add-then-remove squash instead of creating an empty commit', async () => {
+		const base = shas.v04!;
+		const added = await repo.commit('add temporary file', { 'temporary.txt': 'temporary\n' });
+		await repo.gitOk(['rm', 'temporary.txt']);
+		const removed = await repo.commit('remove temporary file');
+		assert.equal(await repo.tree(removed), await repo.tree(base), 'the selected run has no net tree change');
+		await repo.gitOk(['tag', 'temporary-added', added]);
+		await repo.gitOk(['tag', 'temporary-removed', removed]);
+
+		const result = await squashCommits(repo.ctx, { commits: [added, removed] });
+
+		assert.equal(result.annihilated, true);
+		assert.equal(result.newSha, base, 'the selected commits map to their existing base');
+		assert.equal(result.newTip, base);
+		assert.deepEqual(result.rewritten, [], 'no replacement commit was created');
+		assert.equal(await repo.branchSha('main'), base);
+		assert.deepEqual((await repo.log('main')).map((line) => line.subject), ['v0.4', 'v0.3', 'v0.2', 'v0.1']);
+		assert.equal(await repo.sha('temporary-added'), base, 'tags on the removed history follow the base');
+		assert.equal(await repo.sha('temporary-removed'), base);
+		assert.deepEqual(result.movedTags, ['temporary-added', 'temporary-removed']);
+
+		await repo.ctx.safety.undo(result.journal);
+		assert.equal(await repo.branchSha('main'), removed, 'undo restores the original history');
+		assert.equal(await repo.sha('temporary-added'), added);
+		assert.equal(await repo.sha('temporary-removed'), removed);
+	});
+
+	test('replays descendants on the base when the combined squash result is empty', async () => {
+		const base = shas.v04!;
+		const added = await repo.commit('add temporary file', { 'temporary.txt': 'temporary\n' });
+		await repo.gitOk(['rm', 'temporary.txt']);
+		const removed = await repo.commit('remove temporary file');
+		const descendant = await repo.commit('after the no-op', { 'after.txt': 'after\n' });
+
+		const result = await squashCommits(repo.ctx, { commits: [added, removed] });
+
+		assert.equal(result.annihilated, true);
+		assert.equal(result.newSha, base);
+		assert.notEqual(result.newTip, descendant, 'the descendant is replayed with a mapped parent');
+		assert.deepEqual(result.rewritten.map((entry) => entry.from), [descendant]);
+		const after = await repo.log('main');
+		assert.deepEqual(after.map((line) => line.subject), ['after the no-op', 'v0.4', 'v0.3', 'v0.2', 'v0.1']);
+		assert.deepEqual(after[0]!.parents, [base]);
+		assert.equal(after[0]!.tree, await repo.tree(descendant));
+	});
+
 		test('a blank combined message is accepted and stored as a single space', async () => {
 			for (const typed of ['', '   ']) {
 				const { repo: fresh, shas: freshShas } = await createLinearRepo();

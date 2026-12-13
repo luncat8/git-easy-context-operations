@@ -1801,6 +1801,33 @@ describe('controller - squash flows', () => {
 		}
 	});
 
+	it('removes a net-empty squash without prompting for a discarded commit message', async () => {
+		const { repo, shas } = await createLinearRepo();
+		try {
+			const base = shas.v04!;
+			const added = await repo.commit('add temporary file', { 'temporary.txt': 'temporary\n' });
+			await repo.gitOk(['rm', 'temporary.txt']);
+			const removed = await repo.commit('remove temporary file');
+			const ui = new FakeUI({ confirms: [true] });
+
+			await controllerFor(ui, repo).squashSelectedCommits(repo.dir, [
+				{ gecoKind: 'commit', sha: removed },
+				{ gecoKind: 'commit', sha: added },
+			]);
+
+			assert.equal(ui.inputCalls.length, 0, 'there is no replacement commit message to ask for');
+			assert.match(ui.confirmCalls[0]!.message, /Squash 2 commits on main \(their combined result is empty\)/);
+			assert.match(ui.confirmCalls[0]!.options!.detail!, /no empty commit is created/);
+			assert.equal(ui.progressTitles[0], 'Removing 2 empty-result commits');
+			assert.equal(await repo.branchSha('main'), base);
+			assert.deepEqual((await repo.log('main')).map((line) => line.subject), ['v0.4', 'v0.3', 'v0.2', 'v0.1']);
+			assert.match(ui.askCalls[0]!.message, /no empty commit was created/);
+			assert.match(ui.allLogs(), /no combined commit created/);
+		} finally {
+			repo.cleanup();
+		}
+	});
+
 	it('keeps paragraphs and literal backslashes when the default squash message is accepted', async () => {
 		const { repo } = await createLinearRepo();
 		try {

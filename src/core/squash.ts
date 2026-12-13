@@ -7,11 +7,14 @@
  *
  *   1. the combined commit gets the tree of the **newest** selected commit (it
  *      contains every change of the run), the parents of the **oldest** one and
- *      a message you can edit (default: the newest commit's message);
+ *      a message you can edit (default: the newest commit's message). If that
+ *      tree matches the base, the run is removed without creating an empty
+ *      commit;
  *   2. every descendant of the newest commit up to the branch tip is replayed
  *      with `git commit-tree`, exactly like a reword does;
  *   3. the branch and local tags move together in a compare-and-swap ref
- *      transaction; tags on any selected commit point to the combined commit.
+ *      transaction; tags on selected commits point to the combined commit or,
+ *      when it is omitted, the base.
  *
  * No working tree, no index, no interactive rebase: like the other rewrite
  * operations this works with uncommitted changes and is undone by one
@@ -56,14 +59,17 @@ export interface SquashResult {
 	branch: string;
 	/** Oldest -> newest: the commits that became one. */
 	squashed: SquashedCommit[];
-	/** Parent of the combined commit (the commit before the run), if any. */
+	/** Parent before the selected run, if any. */
 	base?: string;
+	/** The new combined commit, or `base` when an empty result was omitted. */
 	newSha: string;
+	/** True when the combined tree matched `base` and no combined commit was created. */
+	annihilated: boolean;
 	newTip: string;
 	oldTip: string;
 	message: string;
 	defaultMessage: string;
-	/** The combined commit first, then the replayed descendants. */
+	/** Commits actually written: the combined commit (if any), then replayed descendants. */
 	rewritten: RewrittenCommit[];
 	backupRef?: string;
 	/** True when the rewritten commits are already on the remote. */
@@ -314,22 +320,32 @@ export async function squashCommits(ctx: RepoContext, options: SquashOptions): P
 	try {
 		const map = new Map<string, string>();
 		const parents = oldestInfo.parents.slice(0, 1);
-		const combined = await git.commitTree({
-			tree: newestInfo.tree,
-			parents,
-			message,
-			author: oldestInfo.author,
-			committer: preserveCommitterDate
-				? oldestInfo.committer
-				: { ...oldestInfo.committer, date: new Date().toISOString() },
-		});
+		const base = parents[0];
+		const baseTree = base !== undefined ? await git.treeOf(base) : undefined;
+		// When the selected run's final tree is already the base tree, every
+		// selected commit can map straight to that existing base. Creating a
+		// commit here would leave an empty commit behind. A root run has no base
+		// commit to map to, so it still needs a root commit as the branch anchor.
+		const annihilated = base !== undefined && newestInfo.tree === baseTree;
+		const combined = annihilated
+			? base!
+			: await git.commitTree({
+				tree: newestInfo.tree,
+				parents,
+				message,
+				author: oldestInfo.author,
+				committer: preserveCommitterDate
+					? oldestInfo.committer
+					: { ...oldestInfo.committer, date: new Date().toISOString() },
+			});
 		for (const sha of ordered) {
 			map.set(sha, combined);
 		}
 
-		const rewritten: RewrittenCommit[] = [
-			{ from: newest, to: combined, subject: messageSubject(message) },
-		];
+		const rewritten: RewrittenCommit[] = [];
+		if (!annihilated) {
+			rewritten.push({ from: newest, to: combined, subject: messageSubject(message) });
+		}
 		// Read every descendant's data in one parallel sweep first (four
 		// sequential git calls per commit otherwise); the rebuilds below must
 		// stay sequential because each one needs its parent's new sha.
@@ -378,7 +394,9 @@ export async function squashCommits(ctx: RepoContext, options: SquashOptions): P
 		const signed = await Promise.all(ordered.map((sha) => isSignedCommit(git, sha)));
 		const journal = await safety.record({
 			kind: 'squash',
-			summary: `Squashed ${ordered.length} commits into ${shorten(combined)} on ${branchName} ("${previewSubject(message)}")`,
+			summary: annihilated
+				? `Squashed ${ordered.length} commits away on ${branchName} (empty result matched ${shorten(combined)})`
+				: `Squashed ${ordered.length} commits into ${shorten(combined)} on ${branchName} ("${previewSubject(message)}")`,
 			undo: {
 				type: 'refs',
 				refs: updates.map(({ ref, oldValue, value }) => ({ ref, restoreTo: oldValue, expected: value })),
@@ -390,8 +408,9 @@ export async function squashCommits(ctx: RepoContext, options: SquashOptions): P
 		return {
 			branch: branchName,
 			squashed,
-			base: parents[0],
+			base,
 			newSha: combined,
+			annihilated,
 			newTip,
 			oldTip: branchSha,
 			message,

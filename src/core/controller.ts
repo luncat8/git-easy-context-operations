@@ -665,25 +665,32 @@ export class Controller {
 		const infos = await Promise.all(selection.map((sha) => ctx.git.commitInfo(sha)));
 		const oldest = infos[0]!;
 		const newest = infos[infos.length - 1]!;
+		const base = oldest.parents[0];
+		// Detect a net-empty squash before asking for a message: it will not
+		// create a commit, so there is no resulting message to edit.
+		const annihilated = base !== undefined && newest.tree === await ctx.git.treeOf(base);
 
 		const branch = await this.pickRewriteBranch(ctx, newest.sha, newest, 'Squash');
 		if (!branch) {
 			return;
 		}
 
-		const typed = await this.ui.input({
-			title: `Squash ${infos.length} commits into one`,
-			prompt: `Message of the combined commit (default: the message of ${newest.shortSha})`,
-			value: composeSquashMessage(infos.map((info) => info.message)),
-			multiline: true,
-		});
-		if (typed === undefined) {
-			return;
+		let message = composeSquashMessage(infos.map((info) => info.message));
+		if (!annihilated) {
+			const typed = await this.ui.input({
+				title: `Squash ${infos.length} commits into one`,
+				prompt: `Message of the combined commit (default: the message of ${newest.shortSha})`,
+				value: message,
+				multiline: true,
+			});
+			if (typed === undefined) {
+				return;
+			}
+			// A blank combined message is accepted and stored as one space, the
+			// same way Rename Commit Message stores one - squashing temporary
+			// commits should be able to stay quiet too.
+			message = normalizeMessage(typed) || ' ';
 		}
-		// A blank combined message is accepted and stored as one space, the
-		// same way Rename Commit Message stores one - squashing temporary
-		// commits should be able to stay quiet too.
-		const message = normalizeMessage(typed) || ' ';
 
 		const descendants = await ctx.git.countCommits(`${newest.sha}..refs/heads/${branch}`);
 		const upstream = await ctx.git.upstream(branch);
@@ -691,15 +698,21 @@ export class Controller {
 			// Keep the dialog on one screen: clip every subject and list at
 			// most ten commits by name.
 			const listed = infos.slice(0, 10);
-			const confirmed = await this.confirmDecision(ctx.git.cwd, 'squash.confirm', `Squash ${infos.length} commits into one on ${branch}?`, {
+			const confirmation = annihilated
+				? `Squash ${infos.length} commits on ${branch} (their combined result is empty)?`
+				: `Squash ${infos.length} commits into one on ${branch}?`;
+			const outcome = annihilated
+				? `${infos.length} commits are removed: their combined tree matches the base, so no empty commit is created`
+				: `${infos.length} commits become 1`;
+			const confirmed = await this.confirmDecision(ctx.git.cwd, 'squash.confirm', confirmation, {
 				confirmLabel: 'Squash',
 				destructive: true,
 				detail: [
 					...listed.map((info) => `${info.shortSha}  ${previewSubject(info.message)}`),
 					infos.length > listed.length ? `... and ${infos.length - listed.length} more` : '',
-					`   -> one commit: "${previewSubject(message)}"`,
+					annihilated ? '   -> no replacement commit (the result is empty)' : `   -> one commit: "${previewSubject(message)}"`,
 					'',
-					`${infos.length} commits become 1${descendants > 0 ? `; the ${descendants} commit${descendants === 1 ? '' : 's'} after them are replayed with new SHAs` : ''}. The combined commit keeps the tree of ${newest.shortSha}, so the working tree does not change.`,
+					`${outcome}${descendants > 0 ? `; the ${descendants} commit${descendants === 1 ? '' : 's'} after them are replayed with new SHAs` : ''}. ${annihilated ? 'The working tree does not change.' : `The combined commit keeps the tree of ${newest.shortSha}, so the working tree does not change.`}`,
 					oldest.parents.length > 1 ? `${oldest.shortSha} is a merge commit: only its first parent is kept.` : '',
 					`Recovery point: ${this.settings.backupRefPrefix}... , restore it with "Git Easy Ops: Undo Last Operation".`,
 					upstream?.sha ? `${branch} tracks ${upstream.remote}/${upstream.branch}: a force push is needed afterwards.` : '',
@@ -711,8 +724,9 @@ export class Controller {
 			}
 		}
 
-		const result = await this.ui.withProgress(`Squashing ${infos.length} commits`, async (report) => {
-			report(`combining ${infos.length} commits into one on ${branch}`);
+		const progressTitle = annihilated ? `Removing ${infos.length} empty-result commits` : `Squashing ${infos.length} commits`;
+		const result = await this.ui.withProgress(progressTitle, async (report) => {
+			report(annihilated ? `removing the empty squash result on ${branch}` : `combining ${infos.length} commits into one on ${branch}`);
 			return squashCommits(ctx, { commits: infos.map((info) => info.sha), branch, message });
 		});
 
@@ -720,15 +734,20 @@ export class Controller {
 	}
 
 	private async reportSquash(ctx: RepoContext, result: SquashResult, cwd: string): Promise<void> {
+		const replayedCount = result.rewritten.length - (result.annihilated ? 0 : 1);
 		this.ui.log(
 			[
-				`Squashed ${result.squashed.length} commits into ${shorten(result.newSha)} on ${result.branch}`,
+				result.annihilated
+					? `Squashed ${result.squashed.length} commits away on ${result.branch} (the combined tree matched its base)`
+					: `Squashed ${result.squashed.length} commits into ${shorten(result.newSha)} on ${result.branch}`,
 				`  squashed: ${result.squashed.map((commit) => `${commit.shortSha} ${commit.subject}`).join(' | ')}`,
-				`  message:  ${JSON.stringify(messageSubject(result.message))}`,
+				result.annihilated ? '  message:  discarded (no replacement commit was created)' : `  message:  ${JSON.stringify(messageSubject(result.message))}`,
 				`  tip:      ${shorten(result.oldTip)} -> ${shorten(result.newTip)}`,
-				`  replayed commits after the squash: ${result.rewritten.length - 1}`,
+				`  replayed commits after the squash: ${replayedCount}`,
 				result.movedTags.length ? `  moved local tags: ${result.movedTags.join(', ')} (existing remote tags are not updated)` : '',
-				result.base ? `  parent of the combined commit: ${shorten(result.base)}` : '  the combined commit is a root commit',
+				result.annihilated
+					? `  no combined commit created; the selected commits map to base ${shorten(result.newSha)}`
+					: result.base ? `  parent of the combined commit: ${shorten(result.base)}` : '  the combined commit is a root commit',
 				result.backupRef ? `  recovery point: ${result.backupRef}` : '',
 				result.needsForcePush ? `  a force push to ${result.upstreamRef ?? 'the remote'} is needed` : '',
 				result.otherRefsOnOldHistory.length > 0 ? `  still on the old history: ${result.otherRefsOnOldHistory.join(', ')}` : '',
@@ -746,14 +765,17 @@ export class Controller {
 		}
 		actions.push(ACTIONS.undo);
 
-		const message = `Squashed ${result.squashed.length} commits into ${shorten(result.newSha)} on ${result.branch}: "${previewSubject(result.message)}"`
+		const message = result.annihilated
+			? `Squashed ${result.squashed.length} commits on ${result.branch}; their combined tree matched the base, so no empty commit was created`
+			: `Squashed ${result.squashed.length} commits into ${shorten(result.newSha)} on ${result.branch}: "${previewSubject(result.message)}"`;
+		const reportedMessage = message
 			+ (autoPushed ? ` - automatically force-pushed to ${result.upstreamRef} with lease.` : result.needsForcePush ? ` - ${result.upstreamRef ?? 'the remote'} now needs a force push.` : '.')
 			+ (result.movedTags.length ? ' Local tags moved; existing remote tags are not updated.' : '');
 
 		// Report, not question - and the Force Push button the user just
 		// pressed is the answer to "push anyway?", so the flow does not ask it
 		// again in a modal dialog.
-		this.reportResult(message, { actions, detail: result.needsForcePush && !autoPushed ? SYNC_BUTTON_WARNING : undefined }, async (chosen) => {
+		this.reportResult(reportedMessage, { actions, detail: result.needsForcePush && !autoPushed ? SYNC_BUTTON_WARNING : undefined }, async (chosen) => {
 			if (chosen === ACTIONS.forcePush) {
 				await this.forcePush(cwd, [], 'lease', result.branch, { confirmed: true, context: ctx });
 			} else if (chosen === ACTIONS.forcePushHard) {
