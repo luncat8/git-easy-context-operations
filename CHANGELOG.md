@@ -4,16 +4,49 @@ All notable changes to **Git Easy Ops** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 the project uses [semantic versioning](https://semver.org/).
 
-## 0.4.45
+## 0.4.46
 
 ### Fixed
 
-- **Apply Patch Automatically** no longer commits a plain-diff patch with an
-  empty message under the default `am` mode: the commit is titled
-  `Apply <patch file>` (mailbox patches still keep the message `git am`
-  replays). A subject-less commit shows as a blank row in the graph, so the
-  applied patch looked missing - and the next click then reported "already
-  applied" against a commit nobody could identify.
+- **A plain-diff patch is committed with an empty message again, as asked.**
+  0.4.45 invented the subject `Apply <patch file>` for every plain diff applied
+  in the default `am` mode. That is not the extension's message to write: the
+  user explicitly asked for no message in that case, so the commit is now made
+  with `--allow-empty-message` and stays empty. Mailbox patches still keep the
+  message `git am` replays.
+- **A committed apply now commits exactly what the patch produced.** The commit
+  used `git add -- <paths>` with the patch's *new* paths, but `git apply`
+  deletes a renamed `a/` path in the working tree: the commit recorded the
+  deletion while the renamed file stayed untracked, so a rename lost the new
+  file and left the checkout dirty (` D old.txt`). Staging now covers both
+  sides of a rename and deleted paths (`git add -A`, `git rm --cached
+  --ignore-unmatch`), so renames, renames with edits and pure deletions land in
+  the commit intact. The same `add -A` bug dropped newly created binary
+  sidecars from the commit.
+- **`git am` reporting "already applied" is no longer reported as a new
+  commit.** `git am -3` exits 0 without creating anything when the change is
+  already there ("No changes -- Patch already applied"); the apply reported a
+  commit anyway, gave the previous HEAD as `commitSha`, and (with recovered
+  binary sidecars) amended that pre-existing commit and rewrote a commit it did
+  not create. Nothing is amended now, the result carries
+  `committed: false` / `alreadyApplied: true`, and the journal and the report
+  say that nothing was committed.
+- **A committed apply never commits the user's own uncommitted work.** The
+  `current` destination only refused an edited file when the base probe ran a
+  reverse check or a 3-way merge was attempted; with a plain `git apply`
+  (`geco.threeWayApply` off) a patch applied *over* an edited file in another
+  region, and with `am` the whole file went into the commit. Any local change
+  the patch touches now sends the commit to a branch of its own - and the
+  existing dirty-tree rule turns that into a separate worktree, so the edit
+  stays exactly where it was.
+- **Patch text and commit messages are handed to git in one flush.** The git
+  runner wrote stdin and then called `end()`; if git closed its side early
+  those two could be split, and a patch stream must arrive whole. It now calls
+  `end(data)`, which flushes before closing.
+- **A commit on a detached HEAD is journaled as committed.** The journal used
+  to call it "Applied patch to the working tree ... (not committed)" and offer a
+  `git restore` hint that had nothing to restore; it now names the detached
+  commit and how to keep it.
 - Auto-apply recognizes a patch that is already present as *uncommitted*
   changes (staged, or only in the working tree) and reports it as already
   applied, instead of creating a duplicate branch/worktree and applying the

@@ -1053,3 +1053,169 @@ describe('applyPatch - patch files from disk', () => {
 		assert.deepEqual(cloneLog.split('\n'), ['p1 feature change', 'c1 initial']);
 	});
 });
+
+/**
+ * The commit `applyPatch` makes for a plain diff has to contain exactly what
+ * the patch produced. A rename is the case that used to break: `git apply`
+ * deletes the `a/` path in the working tree and writes the `b/` path, so a
+ * plain `git add -- <b path>` committed the *deletion* and left the rename
+ * target untracked - the commit was missing the file, and the checkout was
+ * left dirty with ` D old.txt` next to the new one.
+ */
+describe('applyPatch - the commit holds exactly what the patch produced', () => {
+	const renamePatch = (from: string, to: string, edit = false) => [
+		`diff --git a/${from} b/${to}`,
+		`similarity index ${edit ? '90' : '100'}%`,
+		`rename from ${from}`,
+		`rename to ${to}`,
+		...(edit
+			? [`--- a/${from}`, `+++ b/${to}`, '@@ -1,3 +1,3 @@', ' a', '-b', '+B', ' c', '']
+			: []),
+		'',
+	].join('\n');
+
+	test('a rename is committed as a rename, not as a deletion plus an untracked file', async () => {
+		for (const threeWay of [true, false]) {
+			const repo = await temp({ settings: { threeWayApply: threeWay } });
+			await repo.commit('base', { 'old.txt': 'content\n' });
+
+			const result = await applyPatch(repo.ctx, {
+				patch: renamePatch('old.txt', 'new.txt'),
+				targetBranch: 'main',
+				destination: 'current',
+				commit: true,
+				commitMessage: 'rename the file',
+			});
+
+			assert.equal(result.committed, true);
+			assert.equal(await repo.subject('main'), 'rename the file');
+			assert.deepEqual(await repo.gitOk(['ls-tree', '--name-only', 'HEAD']).then((out) => out.split('\n')), ['new.txt'], `threeWay=${threeWay}: the rename target is in the commit, the old name is gone`);
+			assert.deepEqual(await repo.statusLines(), [], `threeWay=${threeWay}: nothing is left behind in the working tree`);
+			assert.equal(repo.read('new.txt'), 'content\n');
+		}
+	});
+
+	test('a rename with an edit keeps both the new name and the edit', async () => {
+		const repo = await temp();
+		await repo.commit('base', { 'old.txt': 'a\nb\nc\n' });
+
+		await applyPatch(repo.ctx, {
+			patch: renamePatch('old.txt', 'new.txt', true),
+			targetBranch: 'main',
+			destination: 'current',
+			commit: true,
+		});
+
+		assert.deepEqual(await repo.gitOk(['ls-tree', '--name-only', 'HEAD']).then((out) => out.split('\n')), ['new.txt']);
+		assert.equal(repo.read('new.txt'), 'a\nB\nc\n');
+		assert.deepEqual(await repo.statusLines(), []);
+	});
+
+	test('a pure deletion commits the deleted file without a pathspec error', async () => {
+		const repo = await temp();
+		await repo.commit('base', { 'gone.txt': 'x\n', 'keep.txt': 'y\n' });
+		const patch = [
+			'diff --git a/gone.txt b/gone.txt',
+			'deleted file mode 100644',
+			'index 0000000..1111111',
+			'--- a/gone.txt',
+			'+++ /dev/null',
+			'@@ -1 +0,0 @@',
+			'-x',
+			'',
+		].join('\n');
+
+		const result = await applyPatch(repo.ctx, { patch, targetBranch: 'main', destination: 'current', commit: true, commitMessage: 'drop gone.txt' });
+
+		assert.equal(result.committed, true);
+		assert.deepEqual(await repo.gitOk(['ls-tree', '--name-only', 'HEAD']).then((out) => out.split('\n').filter(Boolean)), ['keep.txt']);
+		assert.deepEqual(await repo.statusLines(), [], 'the deletion was staged and committed, not left behind');
+	});
+
+	test('an empty message stays empty - it is not replaced by a synthesized one', async () => {
+		const repo = await temp();
+		await repo.commit('base', { 'f.txt': 'one\n' });
+		const patch = 'diff --git a/f.txt b/f.txt\nindex 1111111..2222222 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-one\n+two\n';
+
+		await applyPatch(repo.ctx, { patch, targetBranch: 'main', destination: 'current', commit: true, commitMessage: '' });
+
+		assert.equal(await repo.subject('main'), '', 'the caller asked for no message and gets none');
+		assert.equal((await repo.log('main', 1))[0]!.shortSha.length > 0, true);
+	});
+
+	test('a commit on a detached HEAD is journaled as committed, with a usable hint', async () => {
+		const repo = await temp();
+		const base = await repo.commit('base', { 'f.txt': 'one\n' });
+		await repo.gitOk(['checkout', '--quiet', '--detach', base]);
+		const patch = 'diff --git a/f.txt b/f.txt\nindex 1111111..2222222 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-one\n+two\n';
+
+		const result = await applyPatch(repo.ctx, { patch, targetBranch: 'main', destination: 'current', commit: true, commitMessage: 'detached edit' });
+
+		assert.equal(result.committed, true);
+		assert.equal(result.branch, undefined, 'detached HEAD has no branch name');
+		const entry = (await repo.ctx.safety.readJournal()).pop()!;
+		assert.match(entry.summary, /detached HEAD/);
+		assert.match(entry.summary, /committed/);
+		assert.doesNotMatch(entry.summary, /not committed/);
+		assert.match(entry.undo.type === 'none' ? entry.undo.hint : '', /detached HEAD/);
+	});
+
+	test('a committed apply never sweeps a locally edited file into the commit', async () => {
+		// The `current` destination with a plain `git apply` (no --3way) does
+		// not refuse an edited file in another region - it applies over it, and
+		// the commit then holds the user's work. The commit belongs on a branch
+		// of its own; here the dirty tree sends it to a separate worktree.
+		for (const threeWayApply of [true, false]) {
+			const repo = await temp({ settings: { applyPatchDestination: 'current', threeWayApply } });
+			await repo.commit('base', { 'f.txt': 'a\nb\nc\n', 'other.txt': 'o\n' });
+			repo.write('f.txt', 'a\nb\nc\nmy precious local work\n');
+			const patch = ['diff --git a/f.txt b/f.txt', 'index 1111111..2222222 100644', '--- a/f.txt', '+++ b/f.txt', '@@ -1,2 +1,2 @@', '-a', '+A', ' b', ''].join('\n');
+
+			const result = await applyPatch(repo.ctx, {
+				patch,
+				targetBranch: 'main',
+				destination: 'current',
+				commit: true,
+				commitMessage: 'patch commit',
+				applyAtHeadWithoutBranch: true,
+			});
+
+			assert.equal(result.destination, 'worktree', `threeWay=${threeWayApply}: the commit does not go into the dirty checkout`);
+			assert.equal(repo.read('f.txt'), 'a\nb\nc\nmy precious local work\n', 'the local edit is untouched');
+			assert.deepEqual(await repo.statusLines(), [' M f.txt'], 'and still uncommitted');
+			assert.equal(await repo.gitOk(['log', '-1', '--format=%s', 'main']), 'base', 'main did not move');
+		}
+	});
+
+	test('git am reporting "already applied" is not reported as a new commit', async () => {
+		const repo = await temp();
+		await repo.commit('base', { 'f.txt': 'one\n' });
+		await repo.gitOk(['checkout', '--quiet', '-b', 'side']);
+		const side = await repo.commit('side change', { 'f.txt': 'two\n' });
+		await repo.checkout('main');
+		const mailbox = await repo.gitOk(['format-patch', '-1', '--stdout', side]);
+		// The change is already on main: `git am -3` exits 0 without creating a
+		// commit ("No changes -- Patch already applied").
+		await repo.gitOk(['merge', '--quiet', '--no-edit', 'side']);
+		const headBefore = await repo.sha('HEAD');
+
+		// An explicit base skips the reverse probe that would otherwise refuse
+		// earlier, so this is the path that reaches `git am`.
+		const result = await applyPatch(repo.ctx, {
+			patch: mailbox,
+			base: headBefore,
+			targetBranch: 'main',
+			destination: 'newBranch',
+			branchName: 'requested',
+			commit: true,
+		});
+
+		assert.equal(result.committed, false, 'no commit was created, so none is reported');
+		assert.equal(result.alreadyApplied, true);
+		assert.equal(result.commitSha, undefined);
+		assert.equal(await repo.sha('HEAD'), headBefore);
+		assert.equal(await repo.branchSha('requested'), headBefore, 'the new branch holds nothing new');
+		const entry = (await repo.ctx.safety.readJournal()).pop()!;
+		assert.match(entry.summary, /\(not committed\)/);
+	});
+});

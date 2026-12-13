@@ -959,6 +959,34 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 			'Apply it on a new branch or in a separate worktree instead - that is the whole point of finding the proper base.',
 		);
 	}
+	// A *committed* apply on the current checkout commits paths it writes, so
+	// any local change the patch touches would be committed along with it (or,
+	// with a plain `git apply` over an edited file in another region, silently
+	// folded into the patch's own change). A commit swallows the user's work -
+	// the one thing an apply here must never do - so it goes to a branch at HEAD
+	// instead, which the dirty-tree rule below turns into a separate worktree.
+	// An uncommitted apply is fine: git restores the tracked file, leaves
+	// untracked files alone, and the staged change is all that is committed.
+	if (destination === 'current' && options.commit) {
+		const patchPaths = new Set(parsed.files.flatMap((f) => [f.path, f.oldPath].filter(Boolean)));
+		const localChanges = (await git.status({ includeUntracked: true })).filter(
+			(entry) => patchPaths.has(entry.path) || (entry.originalPath !== undefined && patchPaths.has(entry.originalPath)),
+		);
+		if (localChanges.length > 0) {
+			const present = await patchPresentInCheckout(git, parsed.raw);
+			if (present) {
+				throw new GecoError(
+					'already-applied',
+					`Patch is already applied at HEAD (${shorten(base.sha)}): the same changes are already ${present} as uncommitted work on ${headBranch ?? 'the current checkout'}.`,
+					'Commit or discard those local changes first if you want to apply the patch again.',
+				);
+			}
+			destination = 'newBranch';
+			warnings.push(
+				`${localChanges.length === 1 ? 'A file' : `${localChanges.length} files`} the patch touches ${localChanges.length === 1 ? 'has' : 'have'} uncommitted changes (${localChanges.slice(0, 5).map((entry) => entry.path).join(', ')}${localChanges.length > 5 ? ', ...' : ''}), so the patch is committed on a new branch instead of folding that work into the commit.`,
+			);
+		}
+	}
 	if (destination === 'newBranch' && (await git.isDirty())) {
 		destination = 'worktree';
 		warnings.push('The working tree has uncommitted changes, so the patch is applied in a separate worktree instead of checking out a new branch.');
@@ -1058,6 +1086,16 @@ export async function applyPatch(ctx: RepoContext, options: ApplyPatchOptions): 
 				kind: 'applyPatch',
 				summary: `Applied patch on ${previousBranch} and committed ${shorten(commitSha ?? '')}`,
 				undo: { type: 'refs', refs: [{ ref: `refs/heads/${previousBranch}`, restoreTo: headSha, expected: commitSha, resetHard: true }] },
+			});
+		} else if (applied.committed && headSha) {
+			// A commit on a detached HEAD: there is no branch to move back, so
+			// the undo names the commit the checkout has to return to. Saying
+			// "not committed" here (and handing over a `git restore` hint that
+			// has nothing to discard) described the opposite of what happened.
+			await safety.record({
+				kind: 'applyPatch',
+				summary: `Applied patch on the detached HEAD at ${headSha === base.sha ? shorten(base.sha) : shorten(headSha)} and committed ${shorten(commitSha ?? '')}`,
+				undo: { type: 'none', hint: `The patch was committed on a detached HEAD. The commit ${shorten(commitSha ?? '')} is not on a branch - check one out and reset it with: git checkout -b <branch> && git reset --hard ${shorten(headSha)}` },
 			});
 		} else {
 			await safety.record({
@@ -1164,12 +1202,16 @@ interface ApplyInWorktreeResult {
 
 async function applyInWorktree(git: Git, parsed: ParsedPatch, options: ApplyInWorktreeOptions): Promise<ApplyInWorktreeResult> {
 	const paths = parsed.files.map((f) => f.path || f.oldPath).filter(Boolean);
+	// Staging has to see both sides of a rename: the old path is where the
+	// deletion lives, the new path is the untracked file beside it.
+	const stagedPaths = Array.from(new Set(parsed.files.flatMap((f) => [f.path, f.oldPath]).filter(Boolean)));
 	const binaryPaths = options.recoveredBinaries.map((file) => file.targetPath);
 	const hasTextPatch = parsePatch(parsed.raw).files.length > 0;
 
 	// `git am` replays mailbox metadata. A binary without a payload is added
 	// afterwards from its hash-verified sidecar and folded into the new commit.
 	if (options.mailbox && options.commit !== false && hasTextPatch) {
+		const headBefore = await git.revParse('HEAD');
 		const result = await git.amPatch(parsed.raw, { threeWay: options.threeWay });
 		const output = `${result.stdout}\n${result.stderr}`;
 		const alreadyApplied = /No changes -- Patch already applied/i.test(output);
@@ -1190,22 +1232,32 @@ async function applyInWorktree(git: Git, parsed: ParsedPatch, options: ApplyInWo
 		if (alreadyApplied) {
 			options.warnings.push('git am reported the patch was already applied.');
 		}
-		if (binaryPaths.length > 0) {
+		// `git am` exits 0 without creating anything when `-3` recognizes the
+		// change as already present ("No changes -- Patch already applied"), and
+		// a patch that changes nothing is skipped the same way. The refresh below
+		// would then amend the *pre-existing* HEAD - rewriting a commit the user
+		// made, or reporting a commit that was never created - so with nothing of
+		// ours to amend the apply is simply over (and the caller learns that no
+		// commit came out of it).
+		const committedByAm = !alreadyApplied && (await git.revParse('HEAD')) !== headBefore;
+		if (binaryPaths.length > 0 && committedByAm) {
 			await installRecoveredBinaryFiles(git, options.recoveredBinaries);
-			await git.ok(['add', '--', ...binaryPaths]);
-			const amended = alreadyApplied
-				? await git.run(['commit', '-F', '-'], { input: `${parsed.subject ?? 'Recover binary files from patch'} (recovered binaries)\n` })
-				: await git.run(['commit', '--amend', '--no-edit'], { env: { GIT_EDITOR: 'true' } });
+			await git.ok(['add', '-A', '--', ...binaryPaths]);
+			const amended = await git.run(['commit', '--amend', '--no-edit'], { env: { GIT_EDITOR: 'true' } });
 			if (amended.exitCode !== 0) {
 				throw new GecoError('git-failed', 'The patch text was committed, but the recovered binary could not be added to that commit.', `${amended.stdout}\n${amended.stderr}`.trim());
 			}
+		} else if (binaryPaths.length > 0) {
+			options.warnings.push(
+				`The recovered binary file(s) ${binaryPaths.join(', ')} were not installed: git am created no commit for this patch.`,
+			);
 		}
 		return {
 			method: options.threeWay ? 'am-3' : 'am',
 			appliedPaths: paths,
 			conflicts: [],
-			staged: true,
-			committed: true,
+			staged: committedByAm,
+			committed: committedByAm,
 			alreadyApplied,
 		};
 	}
@@ -1226,22 +1278,61 @@ async function applyInWorktree(git: Git, parsed: ParsedPatch, options: ApplyInWo
 	if (binaryPaths.length > 0) {
 		await installRecoveredBinaryFiles(git, options.recoveredBinaries);
 	}
-	const staged = options.threeWay; // `--3way` implies `--index`
-	if (binaryPaths.length > 0 && staged && !options.commit) {
-		await git.ok(['add', '--', ...binaryPaths]);
-	}
+	// `git apply --3way` (and `--index`) leave the change in the index; a plain
+	// apply leaves it in the working tree. Either way it is an *uncommitted*
+	// apply, so `staged` describes what the caller has to look at.
+	const staged = options.threeWay;
 	const conflicts = staged ? await git.conflictedPaths() : [];
 
+	// Commit exactly the patch. A plain `git add -- <paths>` is not enough:
+	// for a rename the patch's `a/` path is *deleted* in the working tree after
+	// `git apply`, and an explicit `git add` of that path records the deletion
+	// while the renamed file stays untracked - the commit then loses the new
+	// file and the rename ends up as ` D old.txt` over a blob that still holds
+	// the old name. `git add -A` stages what the patch produced (new, renamed,
+	// deleted and existing paths alike) and nothing else.
+	//
+	// A path the patch deleted no longer exists - not in the worktree and, with
+	// `--3way`, not in the index either - and `git add -A` refuses a pathspec
+	// that matches nothing at all ("pathspec ... did not match any files"),
+	// which is exactly a pure deletion patch. Such paths are recorded through
+	// `git rm --cached --ignore-unmatch`, which stages the deletion when there
+	// is still an index entry and is a no-op otherwise.
+	const commitPaths = Array.from(new Set([...stagedPaths, ...binaryPaths]));
+	const present: string[] = [];
+	const gone: string[] = [];
+	for (const entry of commitPaths) {
+		try {
+			await fsp.lstat(path.resolve(git.cwd, entry));
+			present.push(entry);
+		} catch {
+			gone.push(entry);
+		}
+	}
+	// `git apply --3way` staged the text part; an uncommitted apply has to stage
+	// the recovered binaries beside it so the result is one reviewable change.
+	if (binaryPaths.length > 0 && staged && !options.commit) {
+		await git.ok(['add', '-A', '--', ...binaryPaths]);
+	}
 	let committed = false;
 	if (options.commit) {
-		if (!staged) {
-			await git.ok(['add', '--', ...paths]);
-		} else if (binaryPaths.length > 0) {
-			await git.ok(['add', '--', ...binaryPaths]);
+		if (gone.length > 0) {
+			await git.ok(['rm', '--cached', '-f', '--ignore-unmatch', '--', ...gone]);
+		}
+		if (present.length > 0) {
+			await git.ok(['add', '-A', '--', ...present]);
 		}
 		const message = options.commitMessage ?? (parsed.subject || '');
-		const commitArgs = message.trim() ? ['commit', '-F', '-'] : ['commit', '--allow-empty-message', '-F', '-'];
-		const commitResult = await git.run(commitArgs, { input: `${message}\n` });
+		// An empty message is a legitimate commit message - a patch taken from
+		// a commit that had none carries none - so this is only about not
+		// letting git trade `--allow-empty-message` for an editor session: a
+		// truly empty `-F -` input still needs the flag, and `-m ""` keeps git
+		// from waiting on one (with an empty stdin it does not).
+		const messageText = `${message}\n`;
+		const env = { GIT_EDITOR: 'true' };
+		const commitResult = message.trim()
+			? await git.run(['commit', '-F', '-'], { input: messageText, env })
+			: await git.run(['commit', '--allow-empty-message', '-m', ''], { env });
 		if (commitResult.exitCode !== 0) {
 			throw new GecoError('git-failed', 'The patch was applied but the commit failed.', `${commitResult.stdout}\n${commitResult.stderr}`.trim());
 		}

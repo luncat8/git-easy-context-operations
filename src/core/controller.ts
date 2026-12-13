@@ -1773,11 +1773,11 @@ export class Controller {
 					destination,
 					branchName,
 					commit: this.settings.patchApplyMode === 'am',
-					// A plain diff carries no commit message of its own, and
-					// mode `am` still commits it: give it a readable subject
-					// instead of an empty one. Mailbox patches keep the
-					// message `git am` replays (this is ignored there).
-					commitMessage: parsePatch(materialized.patch).kind === 'mailbox' ? undefined : `Apply ${materialized.label}`,
+					// No message is invented. A plain diff carries none of its
+					// own, and the user asked for exactly that: the commit of a
+					// plain diff stays empty (`--allow-empty-message`) instead
+					// of being titled `Apply <file>`. A mailbox patch keeps the
+					// message it carries (`git am` replays it).
 				});
 			});
 
@@ -1868,14 +1868,10 @@ export class Controller {
 				// No branch-name question: `applyPatch` derives one from the
 				// patch subject / base.
 				commit: this.settings.patchApplyMode === 'am',
-				// A plain diff carries no commit message of its own, and
-				// mode `am` still commits it: give it a readable subject
-				// instead of an empty one - a subject-less commit shows as a
-				// blank row in the graph, so the applied patch looks missing
-				// and the next click reports "already applied" against a
-				// commit the user cannot identify. Mailbox patches keep the
-				// message `git am` replays (this is ignored there).
-				commitMessage: parsed.kind === 'mailbox' ? undefined : `Apply ${materialized.label}`,
+				// No message is invented: a plain diff has none of its own, so
+				// its commit is left empty (`--allow-empty-message`) instead of
+				// being titled `Apply <file>`. A mailbox patch keeps the message
+				// `git am` replays (this is ignored there).
 				// When the patch fits the latest HEAD, no branch is needed
 				// to hold it: apply it on the current branch.
 				applyAtHeadWithoutBranch: true,
@@ -1968,7 +1964,11 @@ export class Controller {
 				`  destination: ${result.destination}${result.branch ? ` (${result.branch})` : ''}`,
 				result.worktreePath ? `  worktree: ${result.worktreePath}` : '',
 				`  files: ${result.appliedPaths.join(', ') || '(none)'}`,
-				result.committed && result.commitSha ? `  commit: ${shorten(result.commitSha)}` : '  commit: none - the changes are left uncommitted, review and commit them yourself',
+				result.committed && result.commitSha
+					? `  commit: ${shorten(result.commitSha)}`
+					: result.alreadyApplied
+						? '  commit: none - the patch was already applied here, there is nothing new to commit'
+						: '  commit: none - the changes are left uncommitted, review and commit them yourself',
 				result.conflicts.length > 0 ? `  conflicts: ${result.conflicts.join(', ')}` : '',
 				...result.warnings.map((warning) => `  warning: ${warning}`),
 			].filter(Boolean).join('\n'),
@@ -1985,7 +1985,11 @@ export class Controller {
 			: `Patch applied at ${shorten(result.base.sha)} (${result.base.label})${result.branch ? ` on ${result.branch}` : ''}${result.worktreePath ? ` in ${result.worktreePath}` : ''}.`;
 
 		const detail = [
-			result.committed ? '' : 'Nothing was committed - the changes are in the working tree, ready for you to review and commit under your own name.',
+			result.committed
+				? ''
+				: result.alreadyApplied
+					? 'Git reported the patch as already applied here: nothing was changed and nothing was committed.'
+					: 'Nothing was committed - the changes are in the working tree, ready for you to review and commit under your own name.',
 			...result.warnings,
 		].filter(Boolean).join('\n') || undefined;
 

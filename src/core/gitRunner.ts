@@ -52,7 +52,7 @@ export interface SpawnLike {
 export interface SpawnedProcess {
 	stdout: EventSource | null;
 	stderr: EventSource | null;
-	stdin: { write(chunk: string): boolean; end(): void } | null;
+	stdin: { write(chunk: string): boolean; end(chunk?: string): void } | null;
 	on(event: 'error', listener: (err: Error) => void): void;
 	on(event: 'close', listener: (code: number | null) => void): void;
 	kill(signal?: string): void;
@@ -202,10 +202,14 @@ function runSpawned(
 
 			if (execOptions.input !== undefined && child.stdin) {
 				try {
-					child.stdin.write(execOptions.input);
-					child.stdin.end();
+					// `.end(data)` rather than `write` + `end`: separately, `end`
+					// can resolve before the buffered write is flushed when the
+					// child closes its side early, and git would see a *short*
+					// message - a patch stream must arrive whole.
+					child.stdin.end(execOptions.input);
 				} catch {
-					// stdin already closed - git will just see an empty message.
+					// stdin already closed - the child is gone, its exit code
+					// (not the write) is what the caller acts on.
 				}
 			} else if (child.stdin) {
 				try { child.stdin.end(); } catch { /* ignore */ }

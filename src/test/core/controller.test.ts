@@ -1301,7 +1301,7 @@ describe('controller - apply patch automatically', () => {
 		}
 	});
 
-	it('with the default am mode a plain diff is committed under a readable subject, never an empty one', async () => {
+	it('with the default am mode a plain diff is committed without inventing a message', async () => {
 		const { repo, sideSha, baseSha } = await withSideBranch();
 		try {
 			const patchPath = `${repo.root}/side.diff`;
@@ -1315,7 +1315,10 @@ describe('controller - apply patch automatically', () => {
 
 			assert.match(ui.askCalls[0]?.message ?? '', /Patch applied at/, ui.transcript);
 			assert.equal(await repo.gitOk(['branch', '--show-current']), 'main', 'applied on the current branch');
-			assert.equal(await repo.subject('main'), 'Apply side.diff', 'the commit names the patch instead of having no message');
+			// A plain diff carries no message of its own and the flow does not
+			// make one up: the commit is allowed to be empty, exactly as asked.
+			assert.equal(await repo.subject('main'), '', 'no `Apply <file>` subject is synthesized');
+			assert.equal((await repo.log('main'))[0]!.sha.length, 40, 'but the commit itself exists');
 			assert.deepEqual(await repo.statusLines(), [], 'the change was committed, not left behind');
 		} finally {
 			repo.cleanup();
